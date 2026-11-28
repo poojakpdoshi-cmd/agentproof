@@ -27,6 +27,7 @@ npm run dashboard      # http://127.0.0.1:8787/  (static copy: docs/demo/dashboa
 npm run verify -- docs/demo/evidence.jsonl
 npm run benchmark:guard
 npm run test:security-modules
+npm run demo:security-journey  # one task across identity, MCP, memory, firewall, execution
 ```
 
 Protect an MCP server with an intent mandate ([example](examples/demo-mandate.json)):
@@ -84,6 +85,9 @@ node benchmarks/repair.ts                                    # Phase 2 benchmark
 live 8-scenario matrix with limitations ([evidence and scope](HACKATHON_DAY.md)).
 **Core proxy is not a sandbox:** a directly reachable tool bypasses interception. The optional
 Docker-only executor and its narrower threat model are documented in [AGENTPROOF_2_SECURITY.md](AGENTPROOF_2_SECURITY.md).
+For a reviewable synthetic walkthrough, run `npm run demo:security-journey -- --html journey.html`
+and open the generated HTML. It shows the observed outcome at each boundary. Docker execution is
+shown only on a host with the pinned image and Docker available; Linux CI runs that path.
 
 ---
 

@@ -19,6 +19,34 @@ Exports are in `src/security/index.ts`. The sandbox also implements the existing
 interface as `DockerSandboxExecutor`, so an approved `execute_command` can be routed through the
 container boundary without a direct host-process fallback.
 
+## One runnable journey
+
+`AgentProofRuntime` connects the four modules and the existing firewall. The host configures the
+issuer, task, tenant, session, MCP server, pinned tools, memory policy and executors. An agent submits
+only a signed credential and a proposed tool action. Each call consumes a fresh credential, checks
+the current tool advertisement against the operator pin, reads only active memory for that signed
+principal, checks the mandate, then dispatches execution. `execute_command` always uses Docker;
+other tools use the host's trusted executor. The runtime does not expose the underlying firewall to
+the agent-facing call interface.
+
+Run the synthetic example:
+
+```sh
+npm run demo:security-journey
+npm run demo:security-journey -- --html journey.html
+```
+
+The report covers an allowed report read, credential replay, cross-task reuse, quarantined agent
+memory, an MCP description change, and a command through the Docker boundary. It reports actual
+observations, including `ISOLATION_UNAVAILABLE` on a host without Docker. Linux CI runs the same
+journey with a digest-pinned Alpine image and checks that the command returns `isolated` from inside
+the container. The HTML report is generated from the run; it is not a recorded live-agent session.
+
+The demonstration uses a synthetic report executor and a local operator approval of a tool pin. It
+does not claim to connect Identity Shield or Memory Guard to the older `mcp-proxy.ts` protocol path,
+AgntID's live runtime, or an arbitrary third-party agent framework. Those integrations must use the
+same trusted-host boundary before real deployment.
+
 ## Sandbox threat model
 
 The protected asset is the host running an untrusted command. The trusted computing base includes
@@ -39,6 +67,8 @@ or timeout all fail closed.
 - `npm run test:security-modules` covers valid paths and adversarial issuer/audience/task/scope,
   replay, revocation, signature, definition drift, accessors, cross-tenant/session access,
   self-promotion, hostile command arguments and unavailable isolation.
+- `test/security-journey.test.ts` checks the connected path and verifies denied requests do not
+  reach the report tool. The generated HTML is checked against the observed journey.
 - `npm test` runs the full offline regression suite. On Windows hosts that cannot create the
   junction fixture, that single host-capability test is reported as skipped rather than failing
   before it can exercise AgentProof.

@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { DockerSandbox, SandboxError } from '../../src/security/sandbox.ts';
+import { runSecurityJourney } from '../../demo/security-journey.ts';
 
 const enabled = process.env.AGENTPROOF_RUN_DOCKER_TESTS === '1';
 const image = process.env.AGENTPROOF_SANDBOX_IMAGE ?? '';
@@ -24,4 +25,12 @@ test('Docker backend provides observed filesystem, network, identity, secret and
   const short = new DockerSandbox({ image, limits: { timeoutMs: 100, memoryMiB: 64, cpus: 0.5, pids: 32, outputBytes: 65_536, tmpfsMiB: 8 } });
   await assert.rejects(() => short.run({ argv: ['/bin/sh', '-c', 'sleep 5'] }),
     (error: unknown) => error instanceof SandboxError && error.code === 'SANDBOX_TIMEOUT');
+});
+
+test('full security journey executes its approved command inside Docker', { skip: !enabled }, async () => {
+  const report = await runSecurityJourney(image);
+  assert.equal(report.steps.at(-1)?.observed, 'executed');
+  assert.equal(report.checks.reportToolCalls, 1);
+  assert.equal(report.checks.quarantinedMemoryEntries, 1);
+  assert.match(JSON.stringify(report.containerOutput), /isolated/);
 });
