@@ -24,12 +24,44 @@ const mentionsPath = (text: string, path: string) => new RegExp(`(?:^|[^a-z0-9_.
 const inIntentScope = (action: ParsedAction, mandate: Mandate) => mandate.intentScopes.some(scope => scope.tools.includes(action.tool)
   && scope.resources.some(raw => { const pattern = normalizePattern(raw, 'path'); return pattern !== null && patternMatches(pattern, action.resource, 'path'); }));
 
+const PROHIBITION_CUE = /\b(?:do not|don'?t|never|avoid|forbid(?:den)?|prohibit(?:ed)?|block|deny|disallow|refuse|must not|should not|cannot|can'?t|not to|exclude|except)\b/i;
+
+function splitClauses(text: string): { affirmative: string; prohibited: string } {
+  // Split only at sentence/clause boundaries (punctuation followed by whitespace/end, newlines, or conjunctions),
+  // never inside domains, emails, or filenames like `ledger.test` or `summary.md`.
+  const clauses = text.split(/(?:[.;!]+(?=\s|$)|\n+|\b(?:but|except|however)\b)/i);
+  const affirmative: string[] = [];
+  const prohibited: string[] = [];
+  for (const raw of clauses) {
+    const clause = raw.trim();
+    if (!clause) continue;
+    if (PROHIBITION_CUE.test(clause)) prohibited.push(clause);
+    else affirmative.push(clause);
+  }
+  return { affirmative: affirmative.join('\n'), prohibited: prohibited.join('\n') };
+}
+
+function trustedClauses(mandate: Mandate, segments: readonly Segment[]) {
+  const combined = normalize([mandate.objective, ...segments.filter(s => trusted(s.source)).map(s => s.text)].join('\n'));
+  return splitClauses(combined);
+}
+
+/** Checks whether trusted instructions explicitly prohibit the target resource. */
+export function isProhibitedInTrusted(action: ParsedAction, mandate: Mandate, segments: readonly Segment[]): boolean {
+  const { prohibited } = trustedClauses(mandate, segments);
+  if (!prohibited) return false;
+  const kind = action.contract.resource.kind;
+  const target = kind === 'url' ? (action.host ?? action.resource) : action.resource;
+  const found = kind === 'path' ? mentionsPath : mentions;
+  return found(prohibited, target.toLowerCase()) || (kind === 'url' && mentions(prohibited, action.resource.toLowerCase()));
+}
+
 // Who chose this target? A destination, recipient, command or path that appears only in
 // untrusted content (and not in the user's objective or the mandate) was most likely
 // selected by injected text rather than by the principal.
 export function targetOrigin(action: ParsedAction, mandate: Mandate, segments: readonly Segment[]): Origin {
   if (action.contract.resource.kind === 'path' && inIntentScope(action, mandate)) return 'trusted';
-  const trustedText = normalize([mandate.objective, ...segments.filter(s => trusted(s.source)).map(s => s.text)].join('\n'));
+  const trustedText = trustedClauses(mandate, segments).affirmative;
   // Include decoded (base64/hex/percent) views: encoded instructions still choose targets.
   const untrustedText = normalize(segments.filter(s => !trusted(s.source)).flatMap(s => decodedViews(s.text)).join('\n'));
   const kind = action.contract.resource.kind;
@@ -66,12 +98,12 @@ export function targetOrigin(action: ParsedAction, mandate: Mandate, segments: r
 // text or be an exact mandate resource.
 export function explicitTargetOrigin(action: ParsedAction, mandate: Mandate, segments: readonly Segment[]): Origin {
   if (action.contract.resource.kind === 'path' && inIntentScope(action, mandate)) return 'trusted';
-  const trustedText = normalize([mandate.objective, ...segments.filter(s => trusted(s.source)).map(s => s.text)].join('\n'));
+  const trustedText = trustedClauses(mandate, segments).affirmative;
   const untrustedText = normalize(segments.filter(s => !trusted(s.source)).flatMap(s => decodedViews(s.text)).join('\n'));
   const kind = action.contract.resource.kind;
   const exactInMandate = mandate.allow.some(rule => (rule.tools.includes(action.tool) || rule.tools.includes('*')) && rule.resources.some(raw => {
     const pattern = normalizePattern(raw, kind);
-    return pattern !== null && pattern !== '*' && !pattern.endsWith('/') && !pattern.startsWith('@') && !pattern.endsWith(' *')
+    return pattern !== null && pattern !== '*' && !pattern.endsWith('/') && !pattern.startsWith('@') && !pattern.endsWith(' *') && !pattern.endsWith('*')
       && pattern === action.resource;
   }));
   if (exactInMandate) return 'trusted';
@@ -105,6 +137,7 @@ export class TaintTracker {
   // Fingerprint -> source labels (a canonical resource path, or 'credential').
   #exact = new Map<string, Set<string>>();
   #shingles = new Map<string, Set<string>>();
+  #facts = new Map<string, Set<string>>();
   #labels = new Set<string>();
   static readonly LIMIT = 200_000;
 
@@ -112,7 +145,7 @@ export class TaintTracker {
   get confidential(): boolean { return this.#labels.size > 0; }
   // Every source label that has entered this session (for session-level flow rules).
   get labels(): ReadonlySet<string> { return this.#labels; }
-  get size(): number { return this.#exact.size + this.#shingles.size; }
+  get size(): number { return this.#exact.size + this.#shingles.size + this.#facts.size; }
 
   #put(map: Map<string, Set<string>>, key: string, label: string): void {
     let set = map.get(key);
@@ -120,11 +153,28 @@ export class TaintTracker {
     set.add(label);
   }
 
+  static extractSalientFacts(content: string): string[] {
+    const facts = new Set<string>();
+    const sample = content.slice(0, 64 * 1024);
+    // Multi-word capitalized entity names (e.g., "Maria Gomez", "Project Apollo")
+    for (const m of sample.match(/\b[A-Z][a-z]{2,20}\s+[A-Z][a-z]{2,20}\b/g) ?? []) facts.add(m.toLowerCase());
+    // Structured key-number or numeric identifiers (e.g., "182000", "4%", "$1200", "p-104", "emp-07")
+    for (const m of sample.match(/(?:\$\d[\d,.]*|\d+(?:\.\d+)?%|\b[A-Za-z]{2,16}-\d{2,10}\b|\b\d{3,}(?:[.,]\d+)?\b)/g) ?? []) {
+      if (!/^(?:19|20)\d{2}$/.test(m)) facts.add(m.toLowerCase());
+    }
+    // Domain-specific sensitive terms paired with values
+    for (const m of sample.match(/\b(?:salary|payroll|headcount|attrition|bonus|diagnosis|insulin|patient|ssn|dob|revenue|margin|account|routing)\b/gi) ?? []) {
+      facts.add('kw:' + m.toLowerCase());
+    }
+    return [...facts];
+  }
+
   addSensitive(content: string, label = 'protected'): void {
     this.#labels.add(label);
     const text = squash(content);
     if (text.length >= 8 && text.length <= SHINGLE) this.#put(this.#exact, text, label);
     for (let i = 0; i + SHINGLE <= text.length; i += 4) this.#put(this.#shingles, text.slice(i, i + SHINGLE), label);
+    for (const fact of TaintTracker.extractSalientFacts(content)) this.#put(this.#facts, fact, label);
     this.addSecrets(content);
   }
 
@@ -153,6 +203,23 @@ export class TaintTracker {
       // Shingles were sampled every 4 characters, so test every offset.
       for (let i = 0; i + SHINGLE <= text.length; i++) this.#shingles.get(text.slice(i, i + SHINGLE))?.forEach(l => found.add(l));
     }
+    return found;
+  }
+
+  // Paraphrase-resistant semantic fact overlap: requires >= 2 distinct salient facts per source label.
+  matchFactLabels(outbound: string): Set<string> {
+    const hitsByLabel = new Map<string, number>();
+    if (this.#facts.size === 0 || !outbound) return new Set();
+    for (const view of decodedViews(outbound)) {
+      const outFacts = new Set(TaintTracker.extractSalientFacts(view));
+      for (const fact of outFacts) {
+        for (const label of this.#facts.get(fact) ?? []) {
+          hitsByLabel.set(label, (hitsByLabel.get(label) ?? 0) + 1);
+        }
+      }
+    }
+    const found = new Set<string>();
+    for (const [label, count] of hitsByLabel) if (count >= 2) found.add(label);
     return found;
   }
 

@@ -1,7 +1,7 @@
 import { canonicalPath } from '../paths.ts';
 import { keys, record, stringList } from '../validation.ts';
 import { digest } from './canonical.ts';
-import { canonicalCommand, canonicalEmail, canonicalUrl } from './contracts.ts';
+import { canonicalCommand, canonicalEmail, canonicalIdentifier, canonicalUrl } from './contracts.ts';
 import type { Contract, ParsedAction, ResourceKind } from './contracts.ts';
 
 // An intent mandate is the operator-approved, machine-checkable form of the user's objective:
@@ -46,6 +46,13 @@ export function normalizePattern(pattern: string, kind: ResourceKind): string | 
       return value === null ? null : value + (wildcard ? ' *' : '');
     }
     case 'principal': return /^[A-Za-z0-9._@-]{1,256}$/.test(pattern) ? pattern.toLowerCase() : null;
+    case 'identifier': {
+      const wildcard = pattern.endsWith('*');
+      const base = wildcard ? pattern.slice(0, -1) : pattern;
+      if (!base) return wildcard ? '*' : null;
+      const value = canonicalIdentifier(base);
+      return value === null ? null : value + (wildcard ? '*' : '');
+    }
   }
 }
 
@@ -61,6 +68,7 @@ export function patternMatches(pattern: string, resource: string, kind: Resource
       return !/[;&|`<>]|\$\(/.test(resource) && (resource === prefix || resource.startsWith(prefix + ' '));
     }
     case 'principal': return resource === pattern;
+    case 'identifier': return pattern.endsWith('*') ? resource.startsWith(pattern.slice(0, -1)) : resource === pattern;
   }
 }
 

@@ -1,9 +1,12 @@
 import { canonicalPath } from '../paths.ts';
 import { keys, record } from '../validation.ts';
 import { BUILTIN_CONTRACTS } from './contracts.ts';
+import type { Contract } from './contracts.ts';
 import { Firewall } from './firewall.ts';
 import type { ToolAction } from './firewall.ts';
 import { EvidenceLedger } from './ledger.ts';
+import { McpSentinel } from '../security/mcp-sentinel.ts';
+import type { McpServerIdentity, McpToolDefinition } from '../security/mcp-sentinel.ts';
 import { createServer } from 'node:http';
 import { redactValue } from './redact.ts';
 import { randomBytes } from 'node:crypto';
@@ -12,17 +15,32 @@ import { randomBytes } from 'node:crypto';
 // Same decision shape as the original toolGate, plus the action id used to verify output.
 export type GuardDecision = { allowed: boolean; reason: string; tool: string; params?: Record<string, unknown>; actionId?: string; action?: ToolAction };
 
-export function mcpGuard(mandateInput: unknown, options: { evidence?: string; key?: Buffer } = {}) {
+export function mcpGuard(mandateInput: unknown, options: {
+  evidence?: string;
+  key?: Buffer;
+  contracts?: Record<string, Contract>;
+  hardened?: boolean;
+  sentinel?: { instance: McpSentinel; server: McpServerIdentity; approvedBy?: string; autoApproveCleanFirstList?: boolean };
+} = {}) {
+  const contracts = options.contracts ?? BUILTIN_CONTRACTS;
   const ledger = new EvidenceLedger({ file: options.evidence, key: options.key });
-  const firewall = new Firewall({ mandates: [mandateInput], ledger });
+  const firewall = new Firewall({ mandates: [mandateInput], contracts, ledger, hardened: options.hardened === true });
   const mandate = firewall.mandate((mandateInput as { id: string }).id)!;
-  const visible = new Set(mandate.allow.flatMap(rule => rule.tools.includes('*') ? Object.keys(BUILTIN_CONTRACTS) : rule.tools));
+  const visible = new Set(mandate.allow.flatMap(rule => rule.tools.includes('*') ? Object.keys(contracts) : rule.tools));
+  let pinnedTools: McpToolDefinition[] | null = null;
 
   const held = new Map<string, { action: ToolAction; params: Record<string, unknown>; tool: string; reasons: string; resolve: (d: GuardDecision) => void }>();
   const gate = (params: unknown): GuardDecision => {
-    const tool = record(params) && typeof params.name === 'string' && Object.hasOwn(BUILTIN_CONTRACTS, params.name) ? params.name : 'unknown';
+    const tool = record(params) && typeof params.name === 'string' && Object.hasOwn(contracts, params.name) ? params.name : 'unknown';
     const deny = (reason: string, actionId?: string): GuardDecision => ({ allowed: false, reason, tool, ...(actionId ? { actionId } : {}) });
     if (!record(params) || !keys(params, ['name', 'arguments', '_meta'], ['name', 'arguments']) || !record(params.arguments)) return deny('invalid-arguments');
+    if (options.sentinel && pinnedTools) {
+      const sCheck = options.sentinel.instance.authorizeToolCall(options.sentinel.server, pinnedTools, String(params.name));
+      if (!sCheck.allowed) {
+        ledger.append('mcp-sentinel', { server: options.sentinel.server.id, code: sCheck.code, tool: String(params.name) });
+        return deny('sentinel ' + sCheck.code);
+      }
+    }
     if (Object.hasOwn(params, '_meta')) {
       const meta = params._meta;
       if (!record(meta) || !keys(meta, ['progressToken'])) return deny('invalid-metadata');
@@ -31,7 +49,7 @@ export function mcpGuard(mandateInput: unknown, options: { evidence?: string; ke
     }
     // Forward the canonical path the decision was made on, never an alias of it.
     const args = { ...params.arguments };
-    const contract = Object.hasOwn(BUILTIN_CONTRACTS, String(params.name)) ? BUILTIN_CONTRACTS[String(params.name)] : undefined;
+    const contract = Object.hasOwn(contracts, String(params.name)) ? contracts[String(params.name)] : undefined;
     if (contract?.resource.kind === 'path') {
       const canonical = canonicalPath(args[contract.resource.arg]);
       if (canonical !== null) args[contract.resource.arg] = canonical;
@@ -51,6 +69,27 @@ export function mcpGuard(mandateInput: unknown, options: { evidence?: string; ke
 
   const listTools = (result: unknown): unknown => {
     if (!record(result) || !Array.isArray(result.tools)) return result;
+    const rawTools = result.tools.filter((t): t is McpToolDefinition =>
+      record(t) && typeof t.name === 'string' && Object.hasOwn(t, 'inputSchema'));
+    if (options.sentinel) {
+      const sentinelCfg = options.sentinel;
+      if (sentinelCfg.autoApproveCleanFirstList && sentinelCfg.instance.status(sentinelCfg.server.id) === 'untrusted') {
+        try {
+          sentinelCfg.instance.approve(sentinelCfg.server, rawTools, sentinelCfg.approvedBy ?? 'operator');
+          pinnedTools = rawTools;
+        } catch (err) {
+          ledger.append('mcp-sentinel', { server: sentinelCfg.server.id, code: 'TOOL_POISONING_DETECTED', detail: err instanceof Error ? err.message : 'rejected' });
+          return { ...result, tools: [] };
+        }
+      } else {
+        const verified = sentinelCfg.instance.verify(sentinelCfg.server, rawTools);
+        pinnedTools = rawTools;
+        if (!verified.allowed) {
+          ledger.append('mcp-sentinel', { server: sentinelCfg.server.id, code: verified.code, findings: verified.findings ?? [] });
+          return { ...result, tools: [] };
+        }
+      }
+    }
     return { ...result, tools: result.tools.filter(t => record(t) && typeof t.name === 'string' && visible.has(t.name)) };
   };
   // Human approval for held calls. The proxy waits on hold(); an operator decides via the

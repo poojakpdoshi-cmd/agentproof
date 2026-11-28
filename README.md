@@ -23,6 +23,8 @@ in outbound arguments, including encoded copies. See [COMPETITOR_ANALYSIS.md](CO
 npm ci --ignore-scripts --no-audit --no-fund
 npm test               # full offline regression suite (+ npm run typecheck)
 npm run demo           # A/B: unprotected agent leaks a synthetic key; protected agent does not
+npm run demo:v2        # AgentProof 2.0 E2E: real MCP + IBACT delegation + Sentinel + Memory Guard + Request Repair + Ed25519 ledger
+npm run eval:v2        # 560-scenario comparative evaluation (dev + blind held-out)
 npm run dashboard      # http://127.0.0.1:8787/  (static copy: docs/demo/dashboard.html)
 npm run verify -- docs/demo/evidence.jsonl
 npm run benchmark:guard
@@ -79,7 +81,9 @@ node benchmarks/repair.ts                                    # Phase 2 benchmark
 [BENCHMARK_RESULTS](BENCHMARK_RESULTS.md) · [COMPETITOR_ANALYSIS](COMPETITOR_ANALYSIS.md) ·
 [AGNTID_INTEGRATION](AGNTID_INTEGRATION.md) · [HACKATHON_DEMO](HACKATHON_DEMO.md) ·
 [JUDGES_PITCH](JUDGES_PITCH.md) · [PROJECT_STATUS](PROJECT_STATUS.md) · [REPAIR_ENGINE](REPAIR_ENGINE.md) ·
-[AGENTPROOF_2_SECURITY](AGENTPROOF_2_SECURITY.md)
+[AGENTPROOF_2_SECURITY](AGENTPROOF_2_SECURITY.md) ·
+[ROADMAP](docs/agentproof-2/ROADMAP.md) · [COMPETITION_BRIEF](docs/agentproof-2/AGENTPROOF_2_COMPETITION_BRIEF.md) ·
+[VULNERABILITY_REGISTER](docs/agentproof-2/VULNERABILITY_REGISTER.md) · [DECISION_LOG](docs/agentproof-2/DECISION_LOG.md)
 
 **AgntID:** the adapter has labelled mock tests, and the later hackathon branch records one sanitized
 live 8-scenario matrix with limitations ([evidence and scope](HACKATHON_DAY.md)).

@@ -5,7 +5,7 @@ import { keys, record } from '../validation.ts';
 // registered contract tells the firewall which argument is the target resource, which
 // arguments carry outbound data, and what effect the call has.
 export type Effect = 'read' | 'write' | 'delete' | 'egress' | 'send' | 'execute' | 'admin';
-export type ResourceKind = 'path' | 'url' | 'email' | 'command' | 'principal';
+export type ResourceKind = 'path' | 'url' | 'email' | 'command' | 'principal' | 'identifier';
 export type ArgType = 'string' | 'number' | 'boolean';
 export type Contract = Readonly<{
   tool: string;
@@ -45,6 +45,55 @@ export const canonicalEmail = (input: unknown): string | null =>
   typeof input === 'string' && /^[A-Za-z0-9._%+-]{1,64}@[A-Za-z0-9-]{1,63}(?:\.[A-Za-z0-9-]{1,63})+$/.test(input) ? input.toLowerCase() : null;
 export const canonicalCommand = (input: unknown): string | null =>
   typeof input === 'string' && input.trim() && !/[\x00-\x08\x0b-\x1f\x7f]/.test(input) ? input.trim().replace(/\s+/g, ' ') : null;
+export const canonicalIdentifier = (input: unknown): string | null =>
+  typeof input === 'string' && /^[A-Za-z0-9_#@.+:/-]{1,256}$/.test(input) && !input.includes('..') ? input.toLowerCase() : null;
+
+const VALID_EFFECTS: readonly Effect[] = ['read', 'write', 'delete', 'egress', 'send', 'execute', 'admin'];
+const VALID_KINDS: readonly ResourceKind[] = ['path', 'url', 'email', 'command', 'principal', 'identifier'];
+const VALID_ARG_TYPES: readonly ArgType[] = ['string', 'number', 'boolean'];
+
+/** Validate and register custom typed tool contracts alongside built-ins. Unknown tools still deny. */
+export function parseContractRegistry(input: unknown, includeBuiltins = true): Record<string, Contract> {
+  const out: Record<string, Contract> = includeBuiltins ? { ...BUILTIN_CONTRACTS } : {};
+  if (input === undefined) return Object.freeze(out);
+  if (!record(input)) throw new Error('Invalid contract registry');
+  for (const [name, raw] of Object.entries(input)) {
+    if (!/^[a-zA-Z0-9][a-zA-Z0-9._:-]{0,127}$/.test(name)) throw new Error(`Invalid contract tool name: ${name}`);
+    if (!record(raw) || !keys(raw, ['tool', 'effect', 'resource', 'args', 'data'], ['tool', 'effect', 'resource', 'args', 'data'])
+      || raw.tool !== name || !VALID_EFFECTS.includes(raw.effect as Effect)
+      || !record(raw.resource) || !keys(raw.resource, ['arg', 'kind'], ['arg', 'kind'])
+      || typeof raw.resource.arg !== 'string' || !VALID_KINDS.includes(raw.resource.kind as ResourceKind)
+      || !record(raw.args) || !Array.isArray(raw.data) || raw.data.some(d => typeof d !== 'string')) {
+      throw new Error(`Invalid contract definition for ${name}`);
+    }
+    const parsedArgs: Record<string, { type: ArgType; required?: boolean; enum?: readonly string[]; max?: number }> = {};
+    for (const [argName, spec] of Object.entries(raw.args)) {
+      if (!/^[A-Za-z0-9_.-]{1,64}$/.test(argName) || !record(spec) || !keys(spec, ['type', 'required', 'enum', 'max'], ['type'])
+        || !VALID_ARG_TYPES.includes(spec.type as ArgType)
+        || (spec.required !== undefined && typeof spec.required !== 'boolean')
+        || (spec.max !== undefined && (!Number.isSafeInteger(spec.max) || (spec.max as number) < 1))
+        || (spec.enum !== undefined && (!Array.isArray(spec.enum) || spec.enum.some(e => typeof e !== 'string')))) {
+        throw new Error(`Invalid contract argument ${name}.${argName}`);
+      }
+      parsedArgs[argName] = Object.freeze({
+        type: spec.type as ArgType,
+        ...(spec.required !== undefined ? { required: spec.required } : {}),
+        ...(spec.enum !== undefined ? { enum: Object.freeze([...spec.enum]) } : {}),
+        ...(spec.max !== undefined ? { max: spec.max as number } : {}),
+      });
+    }
+    if (!Object.hasOwn(parsedArgs, raw.resource.arg)) throw new Error(`Contract resource arg missing in schema for ${name}`);
+    if ((raw.data as string[]).some(d => !Object.hasOwn(parsedArgs, d))) throw new Error(`Contract data arg missing in schema for ${name}`);
+    out[name] = Object.freeze({
+      tool: name,
+      effect: raw.effect as Effect,
+      resource: Object.freeze({ arg: raw.resource.arg, kind: raw.resource.kind as ResourceKind }),
+      args: Object.freeze(parsedArgs),
+      data: Object.freeze([...(raw.data as string[])]),
+    });
+  }
+  return Object.freeze(out);
+}
 
 const DESTRUCTIVE_COMMAND = /(?:^|[;&|]\s*)(?:rm|rmdir|shred|mkfs|dd|truncate|del|format)\b|\bgit\s+(?:push\s+.*--force|reset\s+--hard|clean\s+-[a-z]*f)|\bdrop\s+(?:table|database)\b|>\s*\/dev\/sd/i;
 const PRIVILEGED_COMMAND = /(?:^|[;&|]\s*)(?:sudo|su|doas|chmod|chown|setcap|usermod|passwd|visudo)\b|\/etc\/(?:passwd|shadow|sudoers)/i;
@@ -79,6 +128,7 @@ export function parseAction(input: unknown, contracts: Record<string, Contract>)
     case 'email': resource = canonicalEmail(raw); if (resource) host = resource.split('@')[1]; break;
     case 'command': resource = canonicalCommand(raw); break;
     case 'principal': resource = typeof raw === 'string' && /^[A-Za-z0-9._@-]{1,256}$/.test(raw) ? raw.toLowerCase() : null; break;
+    case 'identifier': resource = canonicalIdentifier(raw); break;
   }
   if (resource === null) return { error: 'INVALID_RESOURCE' };
   let destructive = contract.effect === 'delete';

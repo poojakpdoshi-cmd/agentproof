@@ -2,8 +2,10 @@
 import { spawn } from 'node:child_process';
 import { readFileSync } from 'node:fs';
 import { toolGate } from './mcp-policy.ts';
+import { parseContractRegistry } from './guard/contracts.ts';
 import { mcpGuard } from './guard/mcp-guard.ts';
 import type { ToolAction } from './guard/firewall.ts';
+import { McpSentinel } from './security/mcp-sentinel.ts';
 import { lines, message, rpcError, send, MAX_FRAME } from './mcp-protocol.ts';
 import type { Id, Message } from './mcp-protocol.ts';
 import { record } from './validation.ts';
@@ -12,16 +14,28 @@ async function main(): Promise<void> {
   const args = process.argv.slice(2);
   if (args.length === 1 && args[0] === '--help') {
     process.stdout.write('Usage: node src/mcp-proxy.ts --policy policy.json -- COMMAND [ARGS...]\n'
-      + '       node src/mcp-proxy.ts --mandate mandate.json [--evidence evidence.jsonl] -- COMMAND [ARGS...]\n');
+      + '       node src/mcp-proxy.ts --mandate mandate.json [--evidence FILE] [--approvals PORT] [--contracts FILE] [--hardened] [--sentinel] -- COMMAND [ARGS...]\n');
     return;
   }
   const guardMode = args[0] === '--mandate';
-  // Guard-mode options between the mandate and '--': --evidence FILE, --approvals PORT, --approval-timeout SECONDS.
   const separator = args.indexOf('--');
   const options = guardMode ? args.slice(2, separator) : [];
-  const flag = (name: string) => options.includes(name) ? options[options.indexOf(name) + 1] : undefined;
-  if (options.length % 2 !== 0 || options.some((o, i) => i % 2 === 0 && !['--evidence', '--approvals', '--approval-timeout'].includes(o))) throw new Error('Invalid arguments');
+  const valueFlags = new Set(['--evidence', '--approvals', '--approval-timeout', '--contracts']);
+  const boolFlags = new Set(['--hardened', '--sentinel']);
+  const flag = (name: string) => {
+    const idx = options.indexOf(name);
+    return idx >= 0 ? options[idx + 1] : undefined;
+  };
+  const hasFlag = (name: string) => options.includes(name);
+  let cursor = 0;
+  while (cursor < options.length) {
+    const opt = options[cursor];
+    if (boolFlags.has(opt)) cursor += 1;
+    else if (valueFlags.has(opt) && cursor + 1 < options.length) cursor += 2;
+    else throw new Error('Invalid arguments');
+  }
   const evidence = flag('--evidence');
+  const contractsFile = flag('--contracts');
   const approvalPort = flag('--approvals') === undefined ? undefined : Number(flag('--approvals'));
   const approvalTimeout = Number(flag('--approval-timeout') ?? 120) * 1000;
   if ((args[0] !== '--policy' && !guardMode) || !args[1] || separator !== (guardMode ? 2 + options.length : 2) || !args[separator + 1]
@@ -31,12 +45,19 @@ async function main(): Promise<void> {
   if (policyBytes.length > MAX_FRAME) throw new Error('Policy too large');
   // Invalid policy or mandate aborts before the upstream process is even created.
   const config: unknown = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(policyBytes));
-  const guard = guardMode ? mcpGuard(config, { evidence }) : undefined;
+  const contracts = contractsFile ? parseContractRegistry(JSON.parse(readFileSync(contractsFile, 'utf8'))) : undefined;
+  const command = args[separator + 1];
+  const sentinel = hasFlag('--sentinel') ? {
+    instance: new McpSentinel(),
+    server: { id: 'mcp-upstream', transport: 'stdio' as const, endpoint: command },
+    approvedBy: 'proxy-operator',
+    autoApproveCleanFirstList: true,
+  } : undefined;
+  const guard = guardMode ? mcpGuard(config, { evidence, contracts, hardened: hasFlag('--hardened'), sentinel }) : undefined;
   const gate = guard ? guard.gate : toolGate(config);
   const approvals = guard && approvalPort !== undefined ? guard.approvalServer(approvalPort) : undefined;
   if (approvals) process.stderr.write(JSON.stringify({ approvals: `http://127.0.0.1:${approvalPort}`, token: approvals.token }) + '\n');
   let heldCalls = 0;
-  const command = args[separator + 1];
   const child = spawn(command, args.slice(separator + 2), { stdio: ['pipe', 'pipe', 'pipe'], shell: false });
   const clientPending = new Map<Id, { method: string; actionId?: string; action?: ToolAction }>();
   const serverPending = new Set<Id>();

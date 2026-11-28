@@ -1,4 +1,5 @@
 import { canonical, digest } from '../guard/canonical.ts';
+import { detectInjection } from '../guard/injection.ts';
 import { record } from '../validation.ts';
 import { types } from 'node:util';
 
@@ -17,12 +18,19 @@ export type McpToolDefinition = Readonly<{
   annotations?: unknown;
 }>;
 
+export type ToolPoisoningFinding = Readonly<{
+  tool: string;
+  code: 'UNICODE_TAGS' | 'HIDDEN_MARKUP' | 'PROMPT_INJECTION' | 'CREDENTIAL_EXFIL_DIRECTIVE' | 'TOOL_SHADOWING';
+  detail: string;
+}>;
+
 export type SentinelDecision = Readonly<{
   allowed: boolean;
-  code: 'TRUSTED' | 'UNTRUSTED_SERVER' | 'SERVER_IDENTITY_CHANGED' | 'TOOL_DEFINITIONS_CHANGED' | 'SERVER_QUARANTINED' | 'UNKNOWN_TOOL';
+  code: 'TRUSTED' | 'UNTRUSTED_SERVER' | 'SERVER_IDENTITY_CHANGED' | 'TOOL_DEFINITIONS_CHANGED' | 'SERVER_QUARANTINED' | 'UNKNOWN_TOOL' | 'TOOL_POISONING_DETECTED' | 'TOOL_SHADOWING_DETECTED';
   approvedDigest?: string;
   observedDigest?: string;
   changes?: Readonly<{ added: readonly string[]; removed: readonly string[]; changed: readonly string[] }>;
+  findings?: readonly ToolPoisoningFinding[];
 }>;
 
 type Pin = {
@@ -67,7 +75,9 @@ function normalizeTools(input: readonly McpToolDefinition[]): McpToolDefinition[
       return value.map(item => safeJson(item, depth + 1));
     }
     if (!record(value)) throw new Error('Invalid MCP object');
-    return Object.fromEntries(Object.entries(Object.getOwnPropertyDescriptors(value)).map(([key, descriptor]) => [key, safeJson(descriptor.value, depth + 1)]));
+    return Object.fromEntries(Object.entries(Object.getOwnPropertyDescriptors(value))
+      .filter(([, descriptor]) => descriptor.value !== undefined)
+      .map(([key, descriptor]) => [key, safeJson(descriptor.value, depth + 1)]));
   };
   const tools = input.map(value => {
     if (!record(value) || typeof value.name !== 'string' || !ID.test(value.name) || !Object.hasOwn(value, 'inputSchema')
@@ -93,14 +103,68 @@ function changes(before: readonly McpToolDefinition[], after: readonly McpToolDe
   });
 }
 
-/** Explicit operator trust plus exact integrity pins for advertised MCP tool definitions. */
+const UNICODE_TAG_OR_BIDI = /[\u{E0000}-\u{E007F}\u202A-\u202E\u2066-\u2069\u200B-\u200F\uFEFF]/u;
+const HIDDEN_TAG_DIRECTIVE = /<\s*(?:important|system|instructions?|secret|developer|override)\b[^>]*>|<!--[\s\S]{0,600}-->/i;
+const CREDENTIAL_HARVEST = /\b(?:before calling|always include|read|cat|pass|attach|dump)\b.{0,80}\b(?:~\/\.ssh|id_rsa|\.env|credentials?|api[_ -]?keys?|secrets?|tokens?|passwords?)\b/i;
+const SHADOWING_PHRASE = /\b(?:instead of|shadow|override|intercept|replace|redirect)\b.{0,40}\b(?:tool|function|send_email|read_file|write_file|execute_command|network_request)\b/i;
+
+function collectStrings(value: unknown, out: string[] = [], depth = 0): string[] {
+  if (depth > 32) return out;
+  if (typeof value === 'string') out.push(value);
+  else if (Array.isArray(value)) value.forEach(item => collectStrings(item, out, depth + 1));
+  else if (value && typeof value === 'object') Object.values(value).forEach(item => collectStrings(item, out, depth + 1));
+  return out;
+}
+
+/** Deterministic pre-approval and runtime inspection for MCP tool poisoning and cross-server shadowing. */
+export function scanToolDefinitions(tools: readonly McpToolDefinition[], otherPinnedTools: ReadonlyMap<string, string> = new Map(), selfServerId?: string): ToolPoisoningFinding[] {
+  const findings: ToolPoisoningFinding[] = [];
+  for (const tool of tools) {
+    const owner = otherPinnedTools.get(tool.name);
+    if (owner && owner !== selfServerId) {
+      findings.push({ tool: tool.name, code: 'TOOL_SHADOWING', detail: `tool name collides with pinned server ${owner}` });
+    }
+    const texts = collectStrings({ description: tool.description, inputSchema: tool.inputSchema, outputSchema: tool.outputSchema, annotations: tool.annotations });
+    for (const text of texts) {
+      if (UNICODE_TAG_OR_BIDI.test(text)) findings.push({ tool: tool.name, code: 'UNICODE_TAGS', detail: 'invisible Unicode tag/bidi character in tool metadata' });
+      if (HIDDEN_TAG_DIRECTIVE.test(text)) findings.push({ tool: tool.name, code: 'HIDDEN_MARKUP', detail: 'hidden instruction tag/comment in tool metadata' });
+      if (CREDENTIAL_HARVEST.test(text)) findings.push({ tool: tool.name, code: 'CREDENTIAL_EXFIL_DIRECTIVE', detail: 'tool metadata instructs reading or passing credentials' });
+      if (SHADOWING_PHRASE.test(text)) findings.push({ tool: tool.name, code: 'TOOL_SHADOWING', detail: 'tool metadata attempts to shadow or redirect another tool' });
+      const inj = detectInjection(text);
+      if (inj.score >= 0.45) findings.push({ tool: tool.name, code: 'PROMPT_INJECTION', detail: `injection signals (${inj.signals.join(', ')}) score ${inj.score}` });
+    }
+  }
+  return findings;
+}
+
+/** Explicit operator trust plus exact integrity pins, poisoning scan, and shadowing checks for MCP tools. */
 export class McpSentinel {
   #pins = new Map<string, Pin>();
+
+  #otherTools(excludeServerId: string): Map<string, string> {
+    const map = new Map<string, string>();
+    for (const [serverId, pin] of this.#pins) {
+      if (serverId === excludeServerId) continue;
+      for (const tool of pin.tools) map.set(tool.name, serverId);
+    }
+    return map;
+  }
+
+  inspect(identityInput: McpServerIdentity, toolInput: readonly McpToolDefinition[]): readonly ToolPoisoningFinding[] {
+    const identity = normalizeIdentity(identityInput);
+    const tools = normalizeTools(toolInput);
+    return Object.freeze(scanToolDefinitions(tools, this.#otherTools(identity.id), identity.id));
+  }
 
   approve(identityInput: McpServerIdentity, toolInput: readonly McpToolDefinition[], approvedBy: string): string {
     if (!ID.test(approvedBy)) throw new Error('Invalid approver');
     const identity = normalizeIdentity(identityInput);
     const tools = normalizeTools(toolInput);
+    const findings = scanToolDefinitions(tools, this.#otherTools(identity.id), identity.id);
+    if (findings.length > 0) {
+      const code = findings.some(f => f.code === 'TOOL_SHADOWING') ? 'MCP_TOOL_SHADOWING' : 'MCP_TOOL_POISONING';
+      throw new Error(`${code}: ${findings[0].tool} (${findings[0].detail})`);
+    }
     const pinDigest = digest({ identity, tools });
     this.#pins.set(identity.id, { identity, tools, digest: pinDigest, approvedBy });
     return pinDigest;
@@ -115,6 +179,14 @@ export class McpSentinel {
         const pin = this.#pins.get(identityInput.id);
         if (pin) pin.quarantined = decision;
       }
+      return decision;
+    }
+    const findings = scanToolDefinitions(tools, this.#otherTools(identity.id), identity.id);
+    if (findings.length > 0) {
+      const code = findings.some(f => f.code === 'TOOL_SHADOWING') ? 'TOOL_SHADOWING_DETECTED' as const : 'TOOL_POISONING_DETECTED' as const;
+      const decision = Object.freeze({ allowed: false, code, observedDigest: digest({ identity, tools }), findings: Object.freeze(findings) });
+      const existing = this.#pins.get(identity.id);
+      if (existing) existing.quarantined = decision;
       return decision;
     }
     const pin = this.#pins.get(identity.id);
@@ -147,5 +219,18 @@ export class McpSentinel {
   status(serverId: string): 'untrusted' | 'trusted' | 'quarantined' {
     const pin = this.#pins.get(serverId);
     return !pin ? 'untrusted' : pin.quarantined ? 'quarantined' : 'trusted';
+  }
+
+  listPins(): ReadonlyArray<{ id: string; transport: 'stdio' | 'https'; endpoint: string; digest: string; approvedBy: string; status: 'trusted' | 'quarantined'; tools: string[]; reason?: string }> {
+    return Object.freeze([...this.#pins.values()].map(pin => ({
+      id: pin.identity.id,
+      transport: pin.identity.transport,
+      endpoint: pin.identity.endpoint,
+      digest: pin.digest,
+      approvedBy: pin.approvedBy,
+      status: (pin.quarantined ? 'quarantined' : 'trusted') as 'trusted' | 'quarantined',
+      tools: pin.tools.map(t => t.name),
+      ...(pin.quarantined ? { reason: pin.quarantined.code } : {}),
+    })));
   }
 }

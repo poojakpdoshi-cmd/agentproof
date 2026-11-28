@@ -1,0 +1,251 @@
+import { generateKeyPairSync } from 'node:crypto';
+import type { KeyObject } from 'node:crypto';
+import { generateKeyPair } from 'jose';
+import type { Contract } from '../guard/contracts.ts';
+import { BUILTIN_CONTRACTS } from '../guard/contracts.ts';
+import type { Executor, ToolAction } from '../guard/firewall.ts';
+import { EvidenceLedger } from '../guard/ledger.ts';
+import type { Segment } from '../guard/provenance.ts';
+import { CapabilityIssuer, CapabilityShield, attenuateCapability } from '../security/capability-shield.ts';
+import type { CapabilityCaveats } from '../security/capability-shield.ts';
+import { IdentityShield, TaskCredentialIssuer } from '../security/identity-shield.ts';
+import { McpSentinel } from '../security/mcp-sentinel.ts';
+import type { McpServerIdentity, McpToolDefinition } from '../security/mcp-sentinel.ts';
+import { MemoryGuard } from '../security/memory-guard.ts';
+import type { MemoryPolicy } from '../security/memory-guard.ts';
+import { AgentProofRuntime } from '../security/runtime.ts';
+import type { RuntimeOutcome } from '../security/runtime.ts';
+import { DockerSandbox } from '../security/sandbox.ts';
+
+export type WrappedToolHandler = (args: Record<string, unknown>, context?: readonly Segment[]) => Promise<RuntimeOutcome>;
+
+export type ProtectedMcpClientOptions = {
+  server: McpServerIdentity;
+  command: string;
+  args?: string[];
+  approvedBy?: string;
+};
+
+/**
+ * Developer-friendly AgentProof 2.0 SDK for securing AI agent workflows, multi-agent delegation,
+ * and real Model Context Protocol (MCP) clients with zero mandatory paid APIs.
+ */
+export class AgentProofSDK {
+  readonly issuerId: string;
+  readonly audience: string;
+  readonly tenant: string;
+  readonly session: string;
+  readonly ledger: EvidenceLedger;
+  readonly ed25519PublicKey: KeyObject;
+  readonly identityShield: IdentityShield;
+  readonly capabilityShield: CapabilityShield;
+  readonly sentinel: McpSentinel;
+  readonly memory: MemoryGuard;
+  readonly contracts: Record<string, Contract>;
+
+  #jwtIssuer: TaskCredentialIssuer;
+  #capIssuer: CapabilityIssuer;
+
+  private constructor(init: {
+    issuerId: string;
+    audience: string;
+    tenant: string;
+    session: string;
+    ledger: EvidenceLedger;
+    ed25519PublicKey: KeyObject;
+    identityShield: IdentityShield;
+    capabilityShield: CapabilityShield;
+    sentinel: McpSentinel;
+    memory: MemoryGuard;
+    contracts: Record<string, Contract>;
+    jwtIssuer: TaskCredentialIssuer;
+    capIssuer: CapabilityIssuer;
+  }) {
+    this.issuerId = init.issuerId;
+    this.audience = init.audience;
+    this.tenant = init.tenant;
+    this.session = init.session;
+    this.ledger = init.ledger;
+    this.ed25519PublicKey = init.ed25519PublicKey;
+    this.identityShield = init.identityShield;
+    this.capabilityShield = init.capabilityShield;
+    this.sentinel = init.sentinel;
+    this.memory = init.memory;
+    this.contracts = init.contracts;
+    this.#jwtIssuer = init.jwtIssuer;
+    this.#capIssuer = init.capIssuer;
+  }
+
+  static async create(options: {
+    issuerId?: string;
+    audience?: string;
+    tenant?: string;
+    session?: string;
+    evidenceFile?: string;
+    contracts?: Record<string, Contract>;
+    memoryPolicies?: readonly MemoryPolicy[];
+    agents?: readonly string[];
+    promoters?: readonly string[];
+  } = {}): Promise<AgentProofSDK> {
+    const issuerId = options.issuerId ?? 'https://identity.agentproof.local';
+    const audience = options.audience ?? 'agentproof-runtime';
+    const tenant = options.tenant ?? 'default-tenant';
+    const session = options.session ?? 'default-session';
+    const jwtKeys = await generateKeyPair('EdDSA');
+    const capKeys = generateKeyPairSync('ed25519');
+    const ledgerKeys = generateKeyPairSync('ed25519');
+    const ledger = new EvidenceLedger({
+      file: options.evidenceFile,
+      ed25519PrivateKey: ledgerKeys.privateKey,
+      ed25519PublicKey: ledgerKeys.publicKey,
+    });
+    const identityShield = new IdentityShield();
+    identityShield.trustIssuer({ issuer: issuerId, kid: 'sdk-jwt-1', publicKey: jwtKeys.publicKey, maxTtlSeconds: 600 });
+    const capabilityShield = new CapabilityShield();
+    capabilityShield.trustRoot(issuerId, 'sdk-cap-1', capKeys.publicKey);
+    const agents = options.agents && options.agents.length > 0 ? [...options.agents] : ['agent-main'];
+    const promoters = options.promoters && options.promoters.length > 0 ? [...options.promoters] : ['security-operator'];
+    const memory = new MemoryGuard({
+      policies: options.memoryPolicies ?? [{
+        id: 'default-memory', tenant, session, namespaces: ['notes'],
+        readers: agents, writers: agents, promoters, trustedSources: ['user', 'operator'], strictPromotion: true,
+      }],
+    });
+    return new AgentProofSDK({
+      issuerId, audience, tenant, session, ledger,
+      ed25519PublicKey: ledgerKeys.publicKey,
+      identityShield, capabilityShield,
+      sentinel: new McpSentinel(), memory,
+      contracts: options.contracts ?? BUILTIN_CONTRACTS,
+      jwtIssuer: new TaskCredentialIssuer({ issuer: issuerId, kid: 'sdk-jwt-1', privateKey: jwtKeys.privateKey, maxTtlSeconds: 600 }),
+      capIssuer: new CapabilityIssuer({ issuer: issuerId, kid: 'sdk-cap-1', privateKey: capKeys.privateKey }),
+    });
+  }
+
+  issueRootCapability(request: {
+    rootSubject: string; agent: string; taskId: string; objective: string;
+    caveats: Omit<CapabilityCaveats, 'expiresAt'> & { ttlSeconds: number };
+  }) {
+    return this.#capIssuer.issueRoot(request);
+  }
+
+  delegate(parentToken: string, parentKey: KeyObject, request: { fromAgent: string; toAgent: string; caveats: CapabilityCaveats }) {
+    return attenuateCapability(parentToken, parentKey, request);
+  }
+
+  async issueStepCredential(request: { subject: string; taskId: string; scopes: readonly string[]; ttlSeconds?: number }) {
+    return this.#jwtIssuer.issue({
+      subject: request.subject, audience: this.audience, taskId: request.taskId,
+      scopes: request.scopes, ttlSeconds: request.ttlSeconds ?? 60,
+    });
+  }
+
+  createRuntime(options: {
+    mandate: unknown;
+    server: McpServerIdentity;
+    listTools: () => Promise<readonly McpToolDefinition[]>;
+    taskId: string;
+    memoryPolicyId?: string;
+    toolExecutor: Executor;
+    sandbox?: DockerSandbox;
+    autoRepairSecrets?: boolean;
+  }): AgentProofRuntime {
+    return new AgentProofRuntime({
+      mandate: options.mandate,
+      contracts: this.contracts,
+      identity: this.identityShield,
+      capabilityShield: this.capabilityShield,
+      sentinel: this.sentinel,
+      memory: this.memory,
+      server: options.server,
+      listTools: options.listTools,
+      issuer: this.issuerId,
+      audience: this.audience,
+      taskId: options.taskId,
+      tenant: this.tenant,
+      session: this.session,
+      memoryPolicyId: options.memoryPolicyId ?? 'default-memory',
+      toolExecutor: options.toolExecutor,
+      sandbox: options.sandbox ?? new DockerSandbox({ image: 'alpine:3.22.2@sha256:4b7ce07002c69e8f3d704a9c5d6fd3053be500b7f1c69fc0d80990c2ad8dd412' }),
+      ledger: this.ledger,
+      hardened: true,
+      autoRepairSecrets: options.autoRepairSecrets ?? true,
+    });
+  }
+
+  /**
+   * Wrap a set of agent tool names into guarded handlers compatible with LangGraph / OpenAI / custom loops.
+   * Each call automatically mints a fresh single-use JWT step credential and enforces IBACT + Firewall + Sentinel.
+   */
+  wrapTools(
+    runtime: AgentProofRuntime,
+    toolNames: readonly string[],
+    identity: { agent: string; taskId: string; capabilityToken?: string },
+  ): Record<string, WrappedToolHandler> {
+    const wrapped: Record<string, WrappedToolHandler> = {};
+    for (const tool of toolNames) {
+      wrapped[tool] = async (args: Record<string, unknown>, context?: readonly Segment[]) => {
+        const cred = await this.issueStepCredential({ subject: identity.agent, taskId: identity.taskId, scopes: [`tool:${tool}`] });
+        const action: ToolAction = { tool, arguments: args };
+        return runtime.call(cred.token, action, { capabilityToken: identity.capabilityToken, context });
+      };
+    }
+    return wrapped;
+  }
+
+  /** Connect to a real MCP stdio server via official @modelcontextprotocol/sdk, pin its tools, and enforce runtime guards. */
+  async connectProtectedStdioMcp(options: ProtectedMcpClientOptions & {
+    mandate: unknown;
+    taskId: string;
+    memoryPolicyId?: string;
+    autoRepairSecrets?: boolean;
+  }) {
+    const [{ Client }, { StdioClientTransport }] = await Promise.all([
+      import('@modelcontextprotocol/sdk/client/index.js'),
+      import('@modelcontextprotocol/sdk/client/stdio.js'),
+    ]);
+    const transport = new StdioClientTransport({ command: options.command, args: options.args ?? [], stderr: 'pipe' });
+    const client = new Client({ name: 'agentproof-sdk-mcp-client', version: '2.0.0' });
+    try {
+      await client.connect(transport, { timeout: 10_000 });
+      const listTools = async (): Promise<readonly McpToolDefinition[]> => {
+        const res = await client.listTools(undefined, { timeout: 5_000 });
+        return res.tools.map(t => ({
+          name: t.name,
+          ...(t.description !== undefined ? { description: t.description } : {}),
+          inputSchema: t.inputSchema,
+          ...(t.outputSchema !== undefined ? { outputSchema: t.outputSchema } : {}),
+          ...(t.annotations !== undefined ? { annotations: t.annotations } : {}),
+        }));
+      };
+      const initialTools = await listTools();
+      this.sentinel.approve(options.server, initialTools, options.approvedBy ?? 'sdk-operator');
+      const runtime = this.createRuntime({
+        mandate: options.mandate,
+        server: options.server,
+        listTools,
+        taskId: options.taskId,
+        memoryPolicyId: options.memoryPolicyId,
+        autoRepairSecrets: options.autoRepairSecrets,
+        toolExecutor: {
+          name: `mcp:${options.server.id}`,
+          async execute(action) {
+            return client.callTool({ name: action.tool, arguments: action.arguments }, undefined, { timeout: 10_000 });
+          },
+        },
+      });
+      return {
+        runtime,
+        initialTools,
+        async close() {
+          await client.close();
+          await transport.close();
+        },
+      };
+    } catch (error) {
+      await client.close().catch(() => {});
+      await transport.close().catch(() => {});
+      throw error;
+    }
+  }
+}

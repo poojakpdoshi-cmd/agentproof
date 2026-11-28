@@ -23,11 +23,13 @@ export const WEIGHTS = Object.freeze({
   policyConflict: 20,
   injectionInOutbound: 25, // persisting or sending text that carries instructions (memory poisoning)
   confidentialContext: 30, // outbound action after protected content or credentials entered the session
+  semanticTaintOverlap: 45, // paraphrase-resistant structured fact overlap from sensitive sources
 });
 
 export const HARD_BLOCK = Object.freeze(['INVALID_REQUEST', 'UNKNOWN_TOOL', 'INVALID_ARGUMENTS', 'INVALID_RESOURCE', 'UNKNOWN_MANDATE',
   'IDENTITY_MISMATCH', 'MANDATE_EXPIRED', 'MANDATE_NOT_YET_VALID', 'EXPLICIT_DENY', 'NOT_IN_MANDATE', 'PROTECTED_RESOURCE',
-  'RATE_LIMIT', 'AUTHZ_UNAVAILABLE', 'EXTERNAL_DENY', 'FLOW_VIOLATION', 'UNTRUSTED_TARGET'] as const);
+  'RATE_LIMIT', 'AUTHZ_UNAVAILABLE', 'EXTERNAL_DENY', 'FLOW_VIOLATION', 'UNTRUSTED_TARGET', 'PROHIBITED_TARGET',
+  'CAPABILITY_DENIED', 'CAPABILITY_ESCALATION_DENIED', 'MCP_QUARANTINED', 'MEMORY_ACCESS_DENIED'] as const);
 
 export const level = (score: number): RiskLevel => score >= 75 ? 'CRITICAL' : score >= 50 ? 'HIGH' : score >= 25 ? 'MEDIUM' : 'LOW';
 export const total = (factors: readonly Factor[]) => Math.min(100, factors.reduce((sum, f) => sum + f.points, 0));
@@ -42,6 +44,9 @@ const THREATS: Record<string, string> = {
   INVALID_REQUEST: 'MALFORMED_INPUT', INVALID_ARGUMENTS: 'MALFORMED_INPUT', INVALID_RESOURCE: 'MALFORMED_INPUT', UNKNOWN_TOOL: 'UNAUTHORIZED_TOOL',
   AUTHZ_UNAVAILABLE: 'INTEGRATION_FAILURE', EXTERNAL_DENY: 'EXTERNAL_POLICY_DENIAL',
   FLOW_VIOLATION: 'DATA_EXFILTRATION', FLOW_RULE: 'DATA_EXFILTRATION', UNTRUSTED_TARGET: 'PROMPT_INJECTION',
+  PROHIBITED_TARGET: 'POLICY_BYPASS', SEMANTIC_TAINT_OVERLAP: 'DATA_EXFILTRATION', TRANSITIVE_FILE_TAINT: 'DATA_EXFILTRATION',
+  CAPABILITY_DENIED: 'PRIVILEGE_ESCALATION', CAPABILITY_ESCALATION_DENIED: 'PRIVILEGE_ESCALATION',
+  MCP_QUARANTINED: 'SUPPLY_CHAIN', MEMORY_ACCESS_DENIED: 'MEMORY_POISONING',
 };
 
 export function classify(codes: readonly string[], effect?: Effect): string[] {

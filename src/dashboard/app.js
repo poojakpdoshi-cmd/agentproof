@@ -19,7 +19,7 @@
     $('badges').replaceChildren(
       el('span', { class: 'badge' + (state.source.mode.startsWith('DEMO') ? ' demo' : '') }, state.source.mode),
       el('span', { class: 'badge mono' }, state.source.file),
-      el('span', { class: 'badge ' + (i.ok ? 'ok' : 'bad') }, i.ok ? (i.macVerified ? 'Evidence verified (hash chain + HMAC)' : 'Evidence verified (hash chain)') : 'Evidence verification FAILED'));
+      el('span', { class: 'badge ' + (i.ok ? 'ok' : 'bad') }, i.ok ? (i.sigVerified ? 'Evidence verified (chain + Ed25519)' : i.macVerified ? 'Evidence verified (chain + HMAC)' : 'Evidence verified (hash chain)') : 'Evidence verification FAILED'));
     const kpi = (v, l) => el('div', { class: 'panel kpi' }, el('div', { class: 'v' }, v ?? '–'), el('div', { class: 'l' }, l));
     $('kpis').replaceChildren(kpi(t.evaluated, 'Actions evaluated'), kpi(t.allowed, 'Allowed'), kpi(t.blocked, 'Blocked'), kpi(t.approval, 'Awaiting approval'),
       kpi(t.approvedByHuman, 'Approved by a human'), kpi(t.executed, 'Executed'), kpi(t.bindingViolations, 'Binding violations stopped'),
@@ -33,9 +33,32 @@
     const kv = (k, v, mono) => [el('dt', {}, k), el('dd', mono ? { class: 'mono' } : {}, v)];
     $('integrity').replaceChildren(...kv('Status', i.ok ? 'Intact: every hash recomputed from content' : 'Tampering or corruption detected'),
       ...kv('Entries', i.entries), ...kv('Head', i.head ? '#' + i.head.seq + ' ' + i.head.hash : '–', true),
-      ...kv('Authenticity', i.macVerified ? 'HMAC verified with operator key' : 'No key supplied: chain only (cannot detect a full rewrite)'),
+      ...kv('Authenticity', i.sigVerified ? 'Ed25519 asymmetric signature verified' : i.macVerified ? 'HMAC verified with operator key' : 'Hash chain only (supply --pubkey or key for full rewrite detection)'),
       ...kv('Truncation', 'Detectable only against an externally recorded head (anchor)'),
       ...(i.issues.length ? kv('Issues', i.issues.map(x => x.code + (x.seq === null ? '' : ' @#' + x.seq)).join(', ')) : []));
+    const s2 = state.security2 || { identityDenials: 0, capabilityDenials: 0, mcpAlerts: 0, memoryAlerts: 0, requestsRepaired: 0, securityEvents: [], dataFlows: [] };
+    if ($('boundaries')) {
+      const events = s2.securityEvents || [];
+      $('boundaries').replaceChildren(
+        el('dl', { class: 'kv' },
+          ...kv('Identity denials', s2.identityDenials),
+          ...kv('IBACT denials', s2.capabilityDenials),
+          ...kv('MCP Sentinel alerts', s2.mcpAlerts),
+          ...kv('Memory Guard blocks', s2.memoryAlerts),
+          ...kv('Requests auto-repaired', s2.requestsRepaired)),
+        ...(events.length ? [el('div', { style: 'margin-top:10px' }, ...events.slice(-6).map(ev =>
+          el('div', { class: 'factor' }, el('b', { class: 'mono' }, ev.boundary), el('div', {}, el('div', { class: 'mono' }, ev.code), el('div', { class: 'muted' }, ev.detail)))))] : []));
+    }
+    if ($('dataflow')) {
+      const flows = s2.dataFlows || [];
+      $('dataflow').replaceChildren(...(flows.length
+        ? [el('tr', {}, el('th', {}, 'Tool'), el('th', {}, 'Target'), el('th', {}, 'Flow / Taint'), el('th', {}, 'Decision')),
+           ...flows.slice(-10).map(f => el('tr', {}, el('td', { class: 'mono', 'data-label': 'Tool' }, f.tool),
+             el('td', { class: 'mono', 'data-label': 'Target' }, f.target),
+             el('td', { class: 'mono', 'data-label': 'Flow' }, (f.factors && f.factors.length ? f.factors.join(', ') : 'clean')),
+             el('td', { 'data-label': 'Decision' }, chip(f.decision))))]
+        : [el('tr', {}, el('td', { class: 'empty' }, 'No outbound data-flow events recorded.'))]));
+    }
     $('mandates').replaceChildren(el('tr', {}, el('th', {}, 'Mandate'), el('th', {}, 'Agent'), el('th', {}, 'User'), el('th', {}, 'Objective'), el('th', {}, 'Expires')),
       ...state.mandates.map(m => el('tr', {}, el('td', { class: 'mono', 'data-label': 'Mandate' }, m.id), el('td', { 'data-label': 'Agent' }, m.agent), el('td', { 'data-label': 'User' }, m.user),
         el('td', { 'data-label': 'Objective' }, m.objective), el('td', { class: 'mono', 'data-label': 'Expires' }, time(m.expiresAt)))));

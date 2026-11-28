@@ -4,6 +4,8 @@
 //   node src/dashboard/server.ts --evidence FILE --export OUT.html [--mode LABEL]
 // Optional AGENTPROOF_EVIDENCE_KEY (hex) enables HMAC verification; AGENTPROOF_ANCHOR="seq:hash"
 // enables truncation detection. Binds to 127.0.0.1 only; no state-changing endpoints.
+import { createPublicKey } from 'node:crypto';
+import type { KeyObject } from 'node:crypto';
 import { createServer } from 'node:http';
 import { readFileSync, writeFileSync } from 'node:fs';
 import { parseJsonl, verifyLedger } from '../guard/ledger.ts';
@@ -14,12 +16,14 @@ const args = process.argv.slice(2);
 const opt = (name: string) => args.includes(name) ? args[args.indexOf(name) + 1] : undefined;
 const evidence = opt('--evidence');
 if (!evidence || args.includes('--help')) {
-  process.stdout.write('Usage: node src/dashboard/server.ts --evidence FILE [--port 8787] [--mode LABEL] [--export OUT.html]\n');
+  process.stdout.write('Usage: node src/dashboard/server.ts --evidence FILE [--port 8787] [--mode LABEL] [--pubkey KEY.pem] [--export OUT.html]\n');
   process.exit(evidence ? 0 : 2);
 }
 const mode = (opt('--mode') ?? 'LIVE EVIDENCE FILE').slice(0, 80);
 const keyHex = process.env.AGENTPROOF_EVIDENCE_KEY;
 const key = keyHex && /^[0-9a-f]{64}$/i.test(keyHex) ? Buffer.from(keyHex, 'hex') : undefined;
+const pubkeyPath = opt('--pubkey');
+const ed25519PublicKey: KeyObject | undefined = pubkeyPath ? createPublicKey(readFileSync(pubkeyPath, 'utf8')) : undefined;
 const anchorRaw = process.env.AGENTPROOF_ANCHOR?.match(/^(\d+):([0-9a-f]{64})$/);
 const anchor: Anchor | undefined = anchorRaw ? { seq: Number(anchorRaw[1]), hash: anchorRaw[2] } : undefined;
 const html = readFileSync(new URL('./index.html', import.meta.url), 'utf8');
@@ -28,7 +32,7 @@ export const css = readFileSync(new URL('./style.css', import.meta.url), 'utf8')
 
 export function state() {
   const parsed = parseJsonl(readFileSync(evidence!, 'utf8'));
-  const verification = verifyLedger(parsed.values, { key, anchor });
+  const verification = verifyLedger(parsed.values, { key, ed25519PublicKey, anchor });
   if (parsed.errors.length) { verification.ok = false; verification.issues.unshift(...parsed.errors); }
   const entries = parsed.values.filter((v): v is Entry => v !== null && typeof v === 'object') as Entry[];
   return summarize(entries, verification, { file: evidence!.split(/[\\/]/).pop()!, mode });

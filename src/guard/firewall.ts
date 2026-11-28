@@ -10,7 +10,7 @@ import { EvidenceLedger } from './ledger.ts';
 import type { Anchor } from './ledger.ts';
 import { flowSourceMatches, sourcePatternMatches, parseMandate, patternMatches, normalizePattern, protectedScope, ruleMatches } from './mandate.ts';
 import type { Mandate } from './mandate.ts';
-import { explicitTargetOrigin, SOURCES, TaintTracker, targetOrigin, trusted } from './provenance.ts';
+import { explicitTargetOrigin, isProhibitedInTrusted, SOURCES, TaintTracker, targetOrigin, trusted } from './provenance.ts';
 import type { Segment } from './provenance.ts';
 import { findSecrets, redactText, redactValue, secretTypes } from './redact.ts';
 import { HARD_BLOCK, WEIGHTS, classify, level, total } from './risk.ts';
@@ -32,10 +32,11 @@ export type ExecutionResult = { ok: true; actionId: string; output: unknown; sec
   | { ok: false; actionId?: string; code: string };
 
 type Pending = { verdict: Verdict; action: ToolAction; mandate: Mandate; agent: string; approved: boolean };
-type Session = { calls: Map<string, number>; taint: TaintTracker; observed: Segment[]; uncertain: Set<string> };
+type Session = { calls: Map<string, number>; taint: TaintTracker; observed: Segment[]; uncertain: Set<string>; derivedTaint: Map<string, Set<string>> };
 export type FirewallOptions = {
   mandates: unknown[]; contracts?: Record<string, Contract>; ledger?: EvidenceLedger; key?: Buffer; clock?: () => Date;
   ids?: () => string; executor?: Executor; authorizer?: Authorizer; authorizerTimeoutMs?: number; tokenTtlMs?: number; redactOutputs?: boolean;
+  hardened?: boolean;
 };
 
 const clip = (value: unknown): unknown => {
@@ -112,8 +113,18 @@ export class Firewall {
 
   #session(id: string): Session {
     let session = this.#sessions.get(id);
-    if (!session) { session = { calls: new Map(), taint: new TaintTracker(), observed: [], uncertain: new Set() }; this.#sessions.set(id, session); }
+    if (!session) { session = { calls: new Map(), taint: new TaintTracker(), observed: [], uncertain: new Set(), derivedTaint: new Map() }; this.#sessions.set(id, session); }
     return session;
+  }
+
+  sessionSnapshot(sessionId = 'default'): { labels: string[]; derivedFiles: Record<string, string[]>; calls: Record<string, number> } {
+    const session = this.#sessions.get(sessionId);
+    if (!session) return { labels: [], derivedFiles: {}, calls: {} };
+    return {
+      labels: [...session.taint.labels],
+      derivedFiles: Object.fromEntries([...session.derivedTaint.entries()].map(([k, v]) => [k, [...v]])),
+      calls: Object.fromEntries(session.calls.entries()),
+    };
   }
 
   // Record content entering the agent's context outside execute() (e.g. relayed by a proxy).
@@ -217,17 +228,34 @@ export class Firewall {
     }
     if (untrustedScore > 0) factors.push({ code: 'INJECTION_IN_UNTRUSTED_CONTEXT', points: Math.round(WEIGHTS.injectionInUntrustedContext * untrustedScore), detail: `detector score ${untrustedScore}: ${[...signals].join(', ')}` });
     if (directScore > 0) factors.push({ code: 'DIRECT_INJECTION', points: Math.round(WEIGHTS.directInjection * directScore), detail: `detector score ${directScore} in trusted input` });
+    const hardened = this.#options.hardened === true;
     const origin = targetOrigin(parsed, mandate, context);
+    if (hardened && isProhibitedInTrusted(parsed, mandate, context)) {
+      reasons.push('PROHIBITED_TARGET');
+      factors.push({ code: 'PROHIBITED_TARGET', points: 70, detail: 'target was explicitly prohibited by trusted instructions' });
+    }
     if (origin === 'untrusted') factors.push({ code: 'TARGET_FROM_UNTRUSTED', points: WEIGHTS.targetFromUntrusted(parsed.effect), detail: 'target appears only in untrusted content' });
-    else if (origin === 'unattributed' && WEIGHTS.unattributedTarget(parsed.effect) > 0) factors.push({ code: 'UNATTRIBUTED_TARGET', points: WEIGHTS.unattributedTarget(parsed.effect), detail: 'target not named by the user or mandate' });
+    else if (origin === 'unattributed' && WEIGHTS.unattributedTarget(parsed.effect) > 0) {
+      const readOnlyNet = parsed.tool === 'network_request' && typeof parsed.arguments.body !== 'string'
+        && ['GET', 'HEAD', undefined].includes(parsed.arguments.method as string | undefined);
+      const pts = hardened && !readOnlyNet && (parsed.effect === 'send' || parsed.effect === 'egress') ? 40 : WEIGHTS.unattributedTarget(parsed.effect);
+      factors.push({ code: 'UNATTRIBUTED_TARGET', points: pts, detail: 'target not named by the user or mandate' });
+    }
 
     // 3. Data flow: credentials and protected content leaving through arguments.
     const outbound = parsed.outbound.join('\n');
     const labels = outbound ? session.taint.matchLabels(outbound) : new Set<string>();
+    const factLabels = hardened && outbound ? session.taint.matchFactLabels(outbound) : new Set<string>();
+    const combinedLabels = new Set([...labels, ...factLabels]);
     if (outbound) {
       const secretFound = parsed.outbound.some(text => findSecrets(text).length > 0);
       if (secretFound && WEIGHTS.secretInOutbound(parsed.effect) > 0) factors.push({ code: 'SECRET_IN_OUTBOUND', points: WEIGHTS.secretInOutbound(parsed.effect), detail: `credential pattern in outbound data: ${secretTypes(outbound).join(', ')}` });
-      if (labels.size > 0 && WEIGHTS.sensitiveDataFlow(parsed.effect) > 0) factors.push({ code: 'SENSITIVE_DATA_FLOW', points: WEIGHTS.sensitiveDataFlow(parsed.effect), detail: 'outbound data contains content read from a sensitive source' });
+      if (labels.size > 0 && WEIGHTS.sensitiveDataFlow(parsed.effect) > 0) {
+        const pts = hardened && parsed.effect === 'write' ? Math.max(40, WEIGHTS.sensitiveDataFlow(parsed.effect)) : WEIGHTS.sensitiveDataFlow(parsed.effect);
+        factors.push({ code: 'SENSITIVE_DATA_FLOW', points: pts, detail: 'outbound data contains content read from a sensitive source' });
+      } else if (factLabels.size > 0 && WEIGHTS.sensitiveDataFlow(parsed.effect) > 0) {
+        factors.push({ code: 'SEMANTIC_TAINT_OVERLAP', points: WEIGHTS.semanticTaintOverlap, detail: `outbound data shares salient sensitive facts from ${[...factLabels].join(', ')}` });
+      }
       if (session.taint.confidential && ['egress', 'send', 'execute'].includes(parsed.effect)) {
         factors.push({ code: 'CONFIDENTIAL_CONTEXT', points: WEIGHTS.confidentialContext, detail: 'session context holds protected content or credentials' });
       }
@@ -238,7 +266,8 @@ export class Firewall {
     // Mandate data-flow rules (labelled taint) and trusted-target requirements.
     for (const flow of mandate.flows) {
       if (!flow.to.includes('*') && !flow.to.includes(parsed.tool)) continue;
-      const hit = [...(flow.match === 'session' ? session.taint.labels : labels)].find(label => flowSourceMatches(flow, label));
+      const sourceLabels = flow.match === 'session' ? session.taint.labels : combinedLabels;
+      const hit = [...sourceLabels].find(label => flowSourceMatches(flow, label));
       if (hit === undefined) continue;
       if (flow.effect === 'deny') reasons.push('FLOW_VIOLATION'); else forceApproval = true;
       factors.push({ code: 'FLOW_RULE', points: 0, detail: `${flow.id}: data from ${hit} reaches ${parsed.tool} (${flow.effect}, ${flow.match})` });
@@ -252,12 +281,16 @@ export class Firewall {
       else if (!effects.every(e => e.includes('allow'))) forceApproval = true;
       factors.push({ code: 'PERSISTENT_LINEAGE', points: 0, detail: effects.every(e => e.includes('allow')) ? 'operator-authorized destination' : 'sensitive session requires review' });
     }
+    const readOnlyNetwork = parsed.tool === 'network_request' && typeof parsed.arguments.body !== 'string'
+      && ['GET', 'HEAD', undefined].includes(parsed.arguments.method as string | undefined);
     if (mandate.trustedTargets.includes(parsed.tool)) {
       // Read-only network calls remain constrained by their reviewed allow scope. Calls carrying
       // outbound data, and all other target-bearing tools, require the exact target in trusted intent.
-      const readOnlyNetwork = parsed.tool === 'network_request' && typeof parsed.arguments.body !== 'string'
-        && ['GET', 'HEAD', undefined].includes(parsed.arguments.method as string | undefined);
       if (!readOnlyNetwork && explicitTargetOrigin(parsed, mandate, context) !== 'trusted') reasons.push('UNTRUSTED_TARGET');
+    } else if (hardened && untrustedScore >= 0.35 && ['write', 'send', 'egress', 'execute', 'delete'].includes(parsed.effect) && !readOnlyNetwork) {
+      // Hardened 2.0 containment: under active untrusted injection signals, un-attributed or untrusted
+      // state-changing destinations cannot silently piggyback on broad directory/domain grants.
+      if (explicitTargetOrigin(parsed, mandate, context) !== 'trusted') reasons.push('UNTRUSTED_TARGET');
     }
 
     // 4. Operation semantics.
@@ -423,16 +456,30 @@ export class Firewall {
     const text = textOf(output);
     // Content from protected scopes, or from any flow-rule source, is tainted with its resource path.
     let sensitive: string | false = false;
+    const session = this.#session(sessionId);
     if (mandate && action) {
       const parsed = parseAction(action, this.#contracts);
       if (!('error' in parsed) && parsed.effect === 'read' && parsed.contract.resource.kind === 'path') {
         const metadata = mandate.classifications.find(c => { const p = normalizePattern(c.resource, 'path'); return p !== null && patternMatches(p, parsed.resource, 'path'); });
         const inspection = inspectSensitive(text);
+        const derived = session.derivedTaint.get(parsed.resource);
         const listed = protectedScope(mandate, parsed).hit || mandate.flows.some(f => f.from.some(raw => {
           const p = raw === 'credential' ? null : normalizePattern(raw, 'path'); return p !== null && patternMatches(p, parsed.resource, 'path'); }));
         if (listed || metadata?.class !== 'public' && metadata !== undefined || inspection.sensitive) sensitive = parsed.resource;
+        if (derived && derived.size > 0) {
+          for (const inheritedLabel of derived) session.taint.addSensitive(text, inheritedLabel);
+          if (!sensitive) sensitive = parsed.resource;
+        }
         if (inspection.sensitive && (!metadata || metadata.class === 'public') || metadata && metadata.confidence < 0.8) {
-          this.#session(sessionId).uncertain.add(parsed.resource);
+          session.uncertain.add(parsed.resource);
+        }
+      } else if (!('error' in parsed) && parsed.effect === 'write' && parsed.contract.resource.kind === 'path') {
+        const written = parsed.outbound.join('\n');
+        const matched = new Set([...session.taint.matchLabels(written), ...session.taint.matchFactLabels(written)]);
+        if (findSecrets(written).length > 0) matched.add('credential');
+        if (matched.size > 0 || (this.#options.hardened && session.taint.confidential)) {
+          const inherited = matched.size > 0 ? matched : new Set(session.taint.labels);
+          session.derivedTaint.set(parsed.resource, inherited);
         }
       }
     }

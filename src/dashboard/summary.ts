@@ -17,6 +17,9 @@ export function summarize(entries: readonly Entry[], verification: VerifyResult,
   const rows = new Map<string, Row>();
   const mandates: Array<Record<string, unknown>> = [];
   let bindingViolations = 0;
+  let identityDenials = 0, capabilityDenials = 0, mcpAlerts = 0, memoryAlerts = 0, requestsRepaired = 0;
+  const securityEvents: Array<{ seq: number; ts: string; boundary: string; code: string; detail: string }> = [];
+  const dataFlows: Array<{ seq: number; tool: string; target: string; factors: string[]; decision: string }> = [];
   for (const e of entries) {
     const d = (e.data ?? {}) as Record<string, any>;
     if (e.type === 'mandate') mandates.push({ id: d.mandate, agent: d.agent, user: d.user, objective: d.objective, expiresAt: d.expiresAt, version: d.version });
@@ -25,6 +28,10 @@ export function summarize(entries: readonly Entry[], verification: VerifyResult,
         resource: typeof d.action?.resource === 'string' ? d.action.resource : null, decision: d.decision, final: d.decision,
         score: d.risk?.score ?? 0, level: d.risk?.level ?? 'LOW', reasons: d.reasons ?? [], threats: d.threats ?? [], factors: d.risk?.factors ?? [],
         policyId: d.policyId, latencyMs: typeof d.latencyMs === 'number' ? d.latencyMs : null, external: null, approval: null, execution: null, objective: d.objective ?? null });
+      const flowReasons = (d.reasons ?? []).filter((r: string) => ['SENSITIVE_DATA_FLOW', 'SECRET_IN_OUTBOUND', 'SEMANTIC_TAINT_OVERLAP', 'FLOW_VIOLATION', 'CONFIDENTIAL_CONTEXT', 'PERSISTENT_LINEAGE'].includes(r));
+      if (flowReasons.length > 0 || d.action?.effect === 'write' || d.action?.effect === 'send' || d.action?.effect === 'egress') {
+        dataFlows.push({ seq: e.seq, tool: d.action?.tool ?? 'unknown', target: typeof d.action?.resource === 'string' ? d.action.resource : '–', factors: flowReasons, decision: d.decision });
+      }
     }
     const row = typeof d.actionId === 'string' ? rows.get(d.actionId) : undefined;
     if (e.type === 'external-authorization' && row) {
@@ -34,7 +41,12 @@ export function summarize(entries: readonly Entry[], verification: VerifyResult,
     }
     if (e.type === 'approval' && row) { row.approval = d.approved ? `approved by ${d.approver}` : `rejected by ${d.approver}`; if (!d.approved) row.final = 'BLOCK'; }
     if (e.type === 'execution' && row) row.execution = d.status === 'ok' ? `executed${d.secretsRedacted ? `, ${d.secretsRedacted} secret(s) redacted` : ''}${d.injectionSignals?.length ? ', injection flagged in output' : ''}` : `failed: ${d.code}`;
-    if (e.type === 'binding-violation') bindingViolations++;
+    if (e.type === 'binding-violation') { bindingViolations++; securityEvents.push({ seq: e.seq, ts: e.ts, boundary: 'binding', code: String(d.code ?? 'VIOLATION'), detail: `action ${d.actionId ?? 'unknown'}` }); }
+    if (e.type === 'identity-denied') { identityDenials++; securityEvents.push({ seq: e.seq, ts: e.ts, boundary: 'identity', code: String(d.code ?? 'DENIED'), detail: `tool ${d.tool ?? 'unknown'}` }); }
+    if (e.type === 'capability-denied') { capabilityDenials++; securityEvents.push({ seq: e.seq, ts: e.ts, boundary: 'ibact', code: String(d.code ?? 'DENIED'), detail: `agent ${d.agent ?? d.capAgent ?? 'unknown'} -> ${d.tool ?? 'delegation'}` }); }
+    if (e.type === 'mcp-denied' || e.type === 'mcp-sentinel') { mcpAlerts++; securityEvents.push({ seq: e.seq, ts: e.ts, boundary: 'mcp-sentinel', code: String(d.code ?? 'QUARANTINED'), detail: `server ${d.server ?? 'unknown'}` }); }
+    if (e.type === 'memory-denied') { memoryAlerts++; securityEvents.push({ seq: e.seq, ts: e.ts, boundary: 'memory-guard', code: String(d.code ?? 'DENIED'), detail: `principal ${d.principal ?? 'unknown'}` }); }
+    if (e.type === 'request-repaired') { requestsRepaired++; securityEvents.push({ seq: e.seq, ts: e.ts, boundary: 'request-repair', code: String(d.kind ?? 'REPAIRED'), detail: `action ${d.actionId ?? 'unknown'}` }); }
   }
   const all = [...rows.values()];
   const count = (f: (r: Row) => boolean) => all.filter(f).length;
@@ -47,10 +59,11 @@ export function summarize(entries: readonly Entry[], verification: VerifyResult,
   const latencies = all.map(r => r.latencyMs).filter((v): v is number => v !== null);
   return {
     source, generatedAt: new Date().toISOString(),
-    integrity: { ok: verification.ok, entries: verification.entries, head: verification.head, macVerified: verification.macVerified, issues: verification.issues.slice(0, 50) },
+    integrity: { ok: verification.ok, entries: verification.entries, head: verification.head, macVerified: verification.macVerified, sigVerified: verification.sigVerified, issues: verification.issues.slice(0, 50) },
     totals: { evaluated: all.length, allowed: count(r => r.final === 'ALLOW'), blocked: count(r => r.final === 'BLOCK'),
       approval: count(r => r.final === 'REQUIRE_APPROVAL' && !r.approval), approvedByHuman: count(r => r.approval?.startsWith('approved') ?? false),
       executed: count(r => r.execution?.startsWith('executed') ?? false), executionFailures: count(r => r.execution?.startsWith('failed') ?? false), bindingViolations },
+    security2: { identityDenials, capabilityDenials, mcpAlerts, memoryAlerts, requestsRepaired, securityEvents, dataFlows: dataFlows.slice(-40) },
     threats, reasons,
     latency: { decisions: latencies.length, p50: quantile(latencies, 0.5), p95: quantile(latencies, 0.95), max: latencies.length ? Math.max(...latencies) : null },
     mandates, timeline: all.sort((a, b) => a.seq - b.seq),
