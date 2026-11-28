@@ -1,0 +1,36 @@
+{
+  "generatedAt": "2026-11-28T20:08:07.603Z",
+  "localDate": "2026-11-29 IST",
+  "node": "v24.19.0",
+  "os": "win32 10.0.26300",
+  "synthetic": true,
+  "identityIssueAndVerify": {
+    "samples": 250,
+    "p50Ms": 0.521,
+    "p95Ms": 0.679,
+    "p99Ms": 2.417,
+    "maxMs": 5.288
+  },
+  "mcpPinnedSnapshotVerify": {
+    "samples": 5000,
+    "p50Ms": 0.023,
+    "p95Ms": 0.061,
+    "p99Ms": 0.145,
+    "maxMs": 0.812
+  },
+  "memoryPolicyWrite": {
+    "samples": 1000,
+    "p50Ms": 0.004,
+    "p95Ms": 0.01,
+    "p99Ms": 0.025,
+    "maxMs": 1.743
+  },
+  "sandboxPolicyConstruction": {
+    "samples": 5000,
+    "p50Ms": 0.001,
+    "p95Ms": 0.003,
+    "p99Ms": 0.004,
+    "maxMs": 0.893
+  },
+  "sandboxIsolationExecution": "not measured locally; Docker was unavailable, so the integration test skipped and the backend fails closed"
+}

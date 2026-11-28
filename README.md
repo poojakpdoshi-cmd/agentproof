@@ -21,11 +21,13 @@ in outbound arguments, including encoded copies. See [COMPETITOR_ANALYSIS.md](CO
 
 ```sh
 npm ci --ignore-scripts --no-audit --no-fund
-npm test               # 163 tests (+ npm run typecheck)
+npm test               # full offline regression suite (+ npm run typecheck)
 npm run demo           # A/B: unprotected agent leaks a synthetic key; protected agent does not
 npm run dashboard      # http://127.0.0.1:8787/  (static copy: docs/demo/dashboard.html)
 npm run verify -- docs/demo/evidence.jsonl
 npm run benchmark:guard
+npm run test:security-modules
+npm run demo:security-journey  # one task across identity, MCP, memory, firewall, execution
 ```
 
 Protect an MCP server with an intent mandate ([example](examples/demo-mandate.json)):
@@ -76,11 +78,16 @@ node benchmarks/repair.ts                                    # Phase 2 benchmark
 [ARCHITECTURE](ARCHITECTURE.md) · [THREAT_MODEL](THREAT_MODEL.md) · [SECURITY](SECURITY.md) ·
 [BENCHMARK_RESULTS](BENCHMARK_RESULTS.md) · [COMPETITOR_ANALYSIS](COMPETITOR_ANALYSIS.md) ·
 [AGNTID_INTEGRATION](AGNTID_INTEGRATION.md) · [HACKATHON_DEMO](HACKATHON_DEMO.md) ·
-[JUDGES_PITCH](JUDGES_PITCH.md) · [PROJECT_STATUS](PROJECT_STATUS.md) · [REPAIR_ENGINE](REPAIR_ENGINE.md)
+[JUDGES_PITCH](JUDGES_PITCH.md) · [PROJECT_STATUS](PROJECT_STATUS.md) · [REPAIR_ENGINE](REPAIR_ENGINE.md) ·
+[AGENTPROOF_2_SECURITY](AGENTPROOF_2_SECURITY.md)
 
-**AgntID:** the adapter follows the official `agntid-python` SDK contract and is tested against a
-labelled **mock** runtime only. A live run needs organizer-provided access ([details](AGNTID_INTEGRATION.md)).
-**Not a sandbox:** AgentProof intercepts requests; a tool reachable directly bypasses it.
+**AgntID:** the adapter has labelled mock tests, and the later hackathon branch records one sanitized
+live 8-scenario matrix with limitations ([evidence and scope](HACKATHON_DAY.md)).
+**Core proxy is not a sandbox:** a directly reachable tool bypasses interception. The optional
+Docker-only executor and its narrower threat model are documented in [AGENTPROOF_2_SECURITY.md](AGENTPROOF_2_SECURITY.md).
+For a reviewable synthetic walkthrough, run `npm run demo:security-journey -- --html journey.html`
+and open the generated HTML. It shows the observed outcome at each boundary. Docker execution is
+shown only on a host with the pinned image and Docker available; Linux CI runs that path.
 
 ---
 
@@ -111,7 +118,7 @@ npm test
 | Full offline chain Gemini adapter → BAND → MCP retest ([Phase 4.3](docs/phase4.3.md)) | verified offline, reproducible ([evidence](docs/phase4.3-e2e.json)) |
 | Autonomous live Gemini → BAND → retest | **unverified**; requires an authorized operator |
 | Guard pipeline, `--mandate` proxy mode, demo, dashboard, benchmark | verified offline (`npm test`, `npm run demo`, `npm run benchmark:guard`) |
-| AgntID Runtime integration | adapter verified against a **mock** only; live run **unverified** |
+| AgntID Runtime integration | adapter verified against a mock; one sanitized live 8-scenario matrix recorded on 28 Nov ([scope](HACKATHON_DAY.md)) |
 
 In the offline demo, provider replies are scripted and BAND delivery uses the SDK's
 `FakeAgentTools`. No result above is live AI output. The lab's `private/` overgrant
@@ -289,7 +296,8 @@ outside scope. Do not attach real data or tools.
 ## Layout and development
 
 - `src/guard/`: intent mandates, tool contracts, provenance/taint, injection signals, risk, firewall, evidence ledger, MCP guard adapter.
-- `src/integrations/agntid.ts`: AgntID Runtime adapter (tested against `test/fixtures/mock-agntid-runtime.ts` only).
+- `src/integrations/agntid.ts`: AgntID Runtime adapter (mock-tested; later sanitized live matrix scope is in `HACKATHON_DAY.md`).
+- `src/security/`: opt-in Identity Shield, MCP Sentinel, Memory Guard and Docker-only execution boundary ([limits](AGENTPROOF_2_SECURITY.md)).
 - `src/dashboard/`: read-only dashboard server, summary model and static export; `src/verify-evidence.ts`: verifier CLI.
 - `demo/attack-demo.ts`: offline A/B demo; `benchmarks/guard.ts` + `benchmarks/guard/`: 125-scenario benchmark.
 - `src/paths.ts`: portable path validation and canonicalization.

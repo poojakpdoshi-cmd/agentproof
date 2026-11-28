@@ -20,3 +20,10 @@ jobs:
       - run: npm ci --ignore-scripts --no-audit --no-fund
       - run: npm run typecheck
       - run: npm test
+      - name: Verify Docker isolation backend
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          image="alpine:3.22.2@sha256:4b7ce07002c69e8f3d704a9c5d6fd3053be500b7f1c69fc0d80990c2ad8dd412"
+          docker pull "$image"
+          AGENTPROOF_RUN_DOCKER_TESTS=1 AGENTPROOF_SANDBOX_IMAGE="$image" npm run test:sandbox:docker

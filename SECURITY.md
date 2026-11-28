@@ -24,12 +24,16 @@
   until an operator decides through a loopback, bearer-token API (timeout → refused).
 - Repairs are applied only by a named human approver (never the engine or the agent), only to the
   exact policy they were verified against, and can be rolled back; all changes are ledgered.
+- The AgentProof 2.0 modules are opt-in. Their guarantees apply only when the embedding integration
+  calls them at the enforcement point; adding the library files alone cannot protect a bypass path.
 
 ## Operating guidance
 - Keep mandates narrow and short-lived; prefer exact resources over prefixes.
 - Set an evidence HMAC key (32 random bytes, stored outside the agent's reach) and record the
   head anchor elsewhere (`node src/verify-evidence.ts FILE --anchor SEQ:HASH`).
 - Run the proxy as the only path to the upstream (stdio child process).
+- For untrusted command execution, use `DockerSandboxExecutor` as the only executor and satisfy the
+  boundary in `AGENTPROOF_2_SECURITY.md`; never expose a host shell or Docker socket to the agent.
 - Use synthetic data in tests; test fixtures assemble credential-shaped strings at runtime.
 - Never pass keys on the command line: the verifier and dashboard read
   `AGENTPROOF_EVIDENCE_KEY` from the environment.
