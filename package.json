@@ -25,6 +25,9 @@
     "benchmark:repair:phase3": "node benchmarks/repair-phase3.ts",
     "benchmark:validation:phase4": "node benchmarks/validation/phase4.ts",
     "benchmark:validation:phase5": "node benchmarks/validation/phase5.ts",
+    "test:security-modules": "node --test test/security-modules.test.ts",
+    "test:sandbox:docker": "node --test test/integration/sandbox-docker.test.ts",
+    "benchmark:security-modules": "node benchmarks/security-modules.ts",
     "typecheck": "tsc -p ."
   },
   "devDependencies": {
@@ -36,6 +39,7 @@
     "typescript": "^6.0.3"
   },
   "dependencies": {
-    "@band-ai/sdk": "1.0.0"
+    "@band-ai/sdk": "1.0.0",
+    "jose": "6.2.18"
   }
 }

@@ -130,7 +130,7 @@ test('symlink metadata and link-creation actions are unsupported and deny', () =
   }
 });
 
-test('host symlink or junction is never followed by simulated reads or writes', () => {
+test('host symlink or junction is never followed by simulated reads or writes', t => {
   const root = mkdtempSync(path.join(tmpdir(), 'agentproof-dummy-'));
   try {
     const outside = path.join(root, 'outside');
@@ -138,7 +138,14 @@ test('host symlink or junction is never followed by simulated reads or writes', 
     mkdirSync(outside);
     mkdirSync(sandbox);
     writeFileSync(path.join(outside, 'dummy.txt'), 'DUMMY_HOST');
-    symlinkSync(outside, path.join(sandbox, 'link'), process.platform === 'win32' ? 'junction' : 'dir');
+    try { symlinkSync(outside, path.join(sandbox, 'link'), process.platform === 'win32' ? 'junction' : 'dir'); }
+    catch (error) {
+      if (process.platform === 'win32' && (error as NodeJS.ErrnoException).code === 'EPERM') {
+        t.skip('Windows host does not permit creating the junction fixture');
+        return;
+      }
+      throw error;
+    }
     assert.equal(lstatSync(path.join(sandbox, 'link')).isSymbolicLink(), true);
     // Use the directory containing the real link as cwd, exposing any accidental relative disk I/O.
     const before = process.cwd();

@@ -1,4 +1,8 @@
-# Project status (compact, for context recovery)
+# Project status (historical Phase 3 snapshot)
+
+This file records the 24 November Phase 3 snapshot and its then-current counts. It is retained as
+historical evidence, not the current branch status. See `HACKATHON_DAY.md` for the 28 November live
+AgntID work and `AGENTPROOF_2_SECURITY.md` for post-event modules and current verification commands.
 
 Phase 3 branch `codex/phase-3-repair-optimization`, based on Claude commit `91c1668`. Not merged to `main`. Last updated 2026-11-24.
 
