@@ -21,7 +21,7 @@ export function renderSecurityJourney(report: Awaited<ReturnType<typeof runSecur
   </style></head><body><header><div class="eyebrow">AgentProof 2.0 · observed local run</div><h1>One task, six boundaries</h1><p>${escapeHtml(report.label)}</p></header><section class="summary" aria-label="Summary"><strong>${report.steps.filter(step => step.observed === step.expected || step.expected === 'blocked' && step.observed.includes(':') || step.expected.startsWith('executed with Docker') && (step.observed === 'executed' || step.observed === 'execution:ISOLATION_UNAVAILABLE')).length} of ${report.steps.length} expected outcomes observed</strong><p>Report tool executed ${report.checks.reportToolCalls} time(s). Active memory: ${report.checks.activeMemoryEntries}; quarantined memory: ${report.checks.quarantinedMemoryEntries}.</p></section><main class="grid">${cards}</main><footer>Generated from the runnable synthetic journey. The command result describes this host only. An isolated Docker execution is verified separately in Linux CI.</footer></body></html>`;
 }
 
-export async function runSecurityJourney(image = 'alpine:3.22.2@sha256:4b7ce07002c69e8f3d704a9c5d6fd3053be500b7f1c69fc0d80990c2ad8dd412') {
+export async function runSecurityJourney(image = 'alpine:3.22.2@sha256:4b7ce07002c69e8f3d704a9c5d6fd3053be500b7f1c69fc0d80990c2ad8dd412', dockerBinary = 'docker') {
   const { privateKey, publicKey } = await generateKeyPair('EdDSA');
   const issuer = new TaskCredentialIssuer({ issuer: 'https://identity.agentproof.test', kid: 'demo-key', privateKey });
   const identity = new IdentityShield();
@@ -48,7 +48,7 @@ export async function runSecurityJourney(image = 'alpine:3.22.2@sha256:4b7ce0700
     identity, sentinel, memory, server, listTools: async () => definitions, issuer: issuer.issuer,
     audience: 'agentproof-runtime', taskId: 'task-42', tenant: 'demo-tenant', session: 'demo-session', memoryPolicyId: 'demo-policy',
     toolExecutor: { name: 'synthetic-report-tool', async execute() { toolCalls++; return { content: [{ type: 'text', text: 'Synthetic revenue increased 12%.' }] }; } },
-    sandbox: new DockerSandbox({ image }),
+    sandbox: new DockerSandbox({ image, binary: dockerBinary }),
   });
   const credential = (scopes: string[], taskId = 'task-42') => issuer.issue({ subject: 'report-agent', audience: 'agentproof-runtime', taskId, scopes, ttlSeconds: 60 });
   const readAction = { tool: 'read_file', arguments: { path: 'reports/q3.md' } };

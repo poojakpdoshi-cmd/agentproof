@@ -3,7 +3,7 @@ import test from 'node:test';
 import { renderSecurityJourney, runSecurityJourney } from '../demo/security-journey.ts';
 
 test('one task passes all four enforcement boundaries and blocks bypass attempts', async () => {
-  const report = await runSecurityJourney('alpine:3.22.2@sha256:' + 'a'.repeat(64));
+  const report = await runSecurityJourney('alpine:3.22.2@sha256:' + 'a'.repeat(64), 'agentproof-intentionally-unavailable-docker');
   assert.deepEqual(report.steps.map(step => step.observed), [
     'executed', 'identity:CREDENTIAL_REPLAY', 'identity:TASK_MISMATCH', 'quarantined',
     'mcp:TOOL_DEFINITIONS_CHANGED', 'execution:ISOLATION_UNAVAILABLE',
