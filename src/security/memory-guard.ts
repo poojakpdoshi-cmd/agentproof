@@ -21,6 +21,7 @@ export type MemoryPolicy = Readonly<{
   namespaces: readonly string[];
   readers: readonly string[];
   writers: readonly string[];
+  trustedWriters?: readonly string[];
   promoters: readonly string[];
   trustedSources: readonly MemorySourceKind[];
   maxEntryBytes?: number;
@@ -76,7 +77,7 @@ function ids(values: readonly string[], label: string): readonly string[] {
 }
 
 function parsePolicy(input: MemoryPolicy): MemoryPolicy {
-  if (!record(input) || Object.keys(input).some(key => !['id', 'tenant', 'session', 'namespaces', 'readers', 'writers', 'promoters', 'trustedSources', 'maxEntryBytes', 'allowRiskyTrustedWrite', 'strictPromotion'].includes(key))
+  if (!record(input) || Object.keys(input).some(key => !['id', 'tenant', 'session', 'namespaces', 'readers', 'writers', 'trustedWriters', 'promoters', 'trustedSources', 'maxEntryBytes', 'allowRiskyTrustedWrite', 'strictPromotion'].includes(key))
     || typeof input.id !== 'string' || typeof input.tenant !== 'string' || typeof input.session !== 'string'
     || !ID.test(input.id) || !ID.test(input.tenant) || !ID.test(input.session)) throw new Error('Invalid memory policy identity');
   if (!stringList(input.trustedSources)) throw new Error('Invalid trusted memory sources');
@@ -86,8 +87,10 @@ function parsePolicy(input: MemoryPolicy): MemoryPolicy {
   if (!Number.isSafeInteger(maxEntryBytes) || maxEntryBytes < 1 || maxEntryBytes > (1 << 20)) throw new Error('Invalid memory entry limit');
   if (input.allowRiskyTrustedWrite !== undefined && typeof input.allowRiskyTrustedWrite !== 'boolean') throw new Error('Invalid memory policy flag');
   if (input.strictPromotion !== undefined && typeof input.strictPromotion !== 'boolean') throw new Error('Invalid memory strictPromotion flag');
+  const trustedWriters = input.trustedWriters !== undefined ? ids(input.trustedWriters, 'trustedWriters') : undefined;
   return Object.freeze({ id: input.id, tenant: input.tenant, session: input.session,
     namespaces: ids(input.namespaces, 'namespaces'), readers: ids(input.readers, 'readers'), writers: ids(input.writers, 'writers'),
+    ...(trustedWriters ? { trustedWriters } : {}),
     promoters: ids(input.promoters, 'promoters'), trustedSources: Object.freeze(trustedSources), maxEntryBytes,
     allowRiskyTrustedWrite: input.allowRiskyTrustedWrite === true,
     strictPromotion: input.strictPromotion === true });
@@ -101,6 +104,7 @@ export class MemoryGuard {
   #policies = new Map<string, MemoryPolicy>();
   #entries = new Map<string, MemoryVersion[]>();
   #partitionHead = new Map<string, string>();
+  #partitionLogs = new Map<string, MemoryVersion[]>();
   #clock: () => Date;
   #ids: () => string;
 
@@ -128,20 +132,39 @@ export class MemoryGuard {
   #seal(partition: string, base: Omit<MemoryVersion, 'prevDigest' | 'entryDigest'>): MemoryVersion {
     const prevDigest = this.#partitionHead.get(partition) ?? MEMORY_GENESIS;
     const entryDigest = sha256(canonical({ ...base, prevDigest }));
+    const sealed = Object.freeze({ ...base, prevDigest, entryDigest });
     this.#partitionHead.set(partition, entryDigest);
-    return Object.freeze({ ...base, prevDigest, entryDigest });
+    const log = this.#partitionLogs.get(partition);
+    if (log) log.push(sealed);
+    else this.#partitionLogs.set(partition, [sealed]);
+    return sealed;
   }
 
   write(input: { namespace: string; content: string; source: MemorySourceKind; sourceId: string }, context: MemoryContext): MemoryVersion {
-    const policy = this.#authorize(context, 'writers', input.namespace);
+    const policy = this.#policies.get(context.policyId);
+    if (!policy || context.tenant !== policy.tenant || context.session !== policy.session || !policy.namespaces.includes(input.namespace)) {
+      throw new Error('MEMORY_ACCESS_DENIED');
+    }
+    const isWriter = policy.writers.includes(context.principal);
+    const isExplicitTrustedWriter = policy.trustedWriters?.includes(context.principal) === true;
+    if (!isWriter && !isExplicitTrustedWriter) throw new Error('MEMORY_ACCESS_DENIED');
     if (typeof input.content !== 'string' || Buffer.byteLength(input.content) > policy.maxEntryBytes! || !ID.test(input.sourceId)
       || !['operator', 'user', 'agent', 'tool', 'web', 'file'].includes(input.source)) throw new Error('INVALID_MEMORY_WRITE');
+    const trustedWriters = policy.trustedWriters ?? (policy.strictPromotion ? policy.promoters : undefined);
+    if (trustedWriters && policy.trustedSources.includes(input.source) && !trustedWriters.includes(context.principal)) {
+      throw new Error('MEMORY_SOURCE_FORGERY');
+    }
+    if (!isWriter && isExplicitTrustedWriter && !policy.trustedSources.includes(input.source)) {
+      throw new Error('MEMORY_ACCESS_DENIED');
+    }
     const id = this.#ids();
     const partition = this.#partition(context);
     if (!ID.test(id) || this.#entries.has(partition + id)) throw new Error('INVALID_MEMORY_ID');
     const time = this.#clock().toISOString();
     const security = scanMemoryContent(input.content);
-    const risky = security.injectionScore >= 0.5 || security.invisibleChars >= 3 || security.secretTypes.length > 0;
+    const risky = policy.strictPromotion
+      ? (security.injectionScore >= 0.3 || security.invisibleChars >= 1 || security.secretTypes.length > 0)
+      : (security.injectionScore >= 0.5 || security.invisibleChars >= 3 || security.secretTypes.length > 0);
     const status: MemoryStatus = policy.trustedSources.includes(input.source) && (!risky || policy.allowRiskyTrustedWrite) ? 'active' : 'quarantined';
     const version = this.#seal(partition, { id, version: 1, namespace: input.namespace, content: input.content, status,
       provenance: Object.freeze({ source: input.source, sourceId: input.sourceId, author: context.principal,
@@ -210,12 +233,20 @@ export class MemoryGuard {
   verifyIntegrity(context: MemoryContext): { ok: boolean; versions: number; head: string } {
     this.#authorize(context, 'readers');
     const prefix = this.#partition(context);
-    const all = [...this.#entries.entries()].filter(([k]) => k.startsWith(prefix)).flatMap(([, h]) => h);
-    let ok = true;
-    for (const v of all) {
+    const log = this.#partitionLogs.get(prefix) ?? [];
+    const entryCount = [...this.#entries.entries()].filter(([k]) => k.startsWith(prefix)).reduce((n, [, h]) => n + h.length, 0);
+    let expectedPrev = MEMORY_GENESIS;
+    let ok = entryCount === log.length;
+    for (const v of log) {
       const { prevDigest, entryDigest, ...rest } = v;
-      if (sha256(v.content) !== v.provenance.contentDigest || sha256(canonical({ ...rest, prevDigest })) !== entryDigest) ok = false;
+      if (prevDigest !== expectedPrev || sha256(v.content) !== v.provenance.contentDigest
+        || sha256(canonical({ ...rest, prevDigest })) !== entryDigest) {
+        ok = false;
+      }
+      expectedPrev = entryDigest;
     }
-    return { ok, versions: all.length, head: this.#partitionHead.get(prefix) ?? MEMORY_GENESIS };
+    const head = this.#partitionHead.get(prefix) ?? MEMORY_GENESIS;
+    if (expectedPrev !== head) ok = false;
+    return { ok, versions: log.length, head };
   }
 }

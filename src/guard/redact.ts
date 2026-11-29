@@ -33,7 +33,7 @@ const DETECTORS: Array<{ type: string; pattern: RegExp; accept?: (match: string)
 ];
 const EMAIL = /\b([A-Za-z0-9._%+-]{1,64})@([A-Za-z0-9.-]{1,253}\.[A-Za-z]{2,24})\b/g;
 const SENSITIVE_KEY = /(?:password|passwd|secret|token|api[_-]?key|authorization|cookie|private[_-]?key|credential)/i;
-const MAX_SCAN = 256 * 1024;
+const MAX_SCAN = (1 << 20) + 4096;
 
 export function findSecrets(text: string): SecretFinding[] {
   const sample = text.length > MAX_SCAN ? text.slice(0, MAX_SCAN) : text;

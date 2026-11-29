@@ -10,9 +10,9 @@ import { CapabilityIssuer, CapabilityShield, attenuateCapability } from '../secu
 import type { CapabilityCaveats } from '../security/capability-shield.ts';
 import { IdentityShield, TaskCredentialIssuer } from '../security/identity-shield.ts';
 import { McpSentinel } from '../security/mcp-sentinel.ts';
-import type { McpServerIdentity, McpToolDefinition } from '../security/mcp-sentinel.ts';
+import type { McpServerIdentity, McpToolDefinition, SentinelDecision } from '../security/mcp-sentinel.ts';
 import { MemoryGuard } from '../security/memory-guard.ts';
-import type { MemoryPolicy } from '../security/memory-guard.ts';
+import type { MemoryPolicy, MemorySourceKind, MemoryVersion } from '../security/memory-guard.ts';
 import { AgentProofRuntime } from '../security/runtime.ts';
 import type { RuntimeOutcome } from '../security/runtime.ts';
 import { DockerSandbox } from '../security/sandbox.ts';
@@ -108,7 +108,8 @@ export class AgentProofSDK {
     const memory = new MemoryGuard({
       policies: options.memoryPolicies ?? [{
         id: 'default-memory', tenant, session, namespaces: ['notes'],
-        readers: agents, writers: agents, promoters, trustedSources: ['user', 'operator'], strictPromotion: true,
+        readers: [...agents, 'host-operator'], writers: agents, trustedWriters: ['host-operator'],
+        promoters, trustedSources: ['user', 'operator'], strictPromotion: true,
       }],
     });
     return new AgentProofSDK({
@@ -140,6 +141,36 @@ export class AgentProofSDK {
     });
   }
 
+  writeMemory(input: { namespace?: string; content: string; source: MemorySourceKind; sourceId: string; principal?: string; policyId?: string }): MemoryVersion {
+    const version = this.memory.write(
+      { namespace: input.namespace ?? 'notes', content: input.content, source: input.source, sourceId: input.sourceId },
+      { policyId: input.policyId ?? 'default-memory', tenant: this.tenant, session: this.session, principal: input.principal ?? 'host-operator' },
+    );
+    if (version.status === 'quarantined') {
+      this.ledger.append('memory-quarantined', { id: version.id, source: input.source, sourceId: input.sourceId, principal: input.principal ?? 'host-operator', signals: version.security.signals });
+    }
+    return version;
+  }
+
+  approveMcpServer(server: McpServerIdentity, tools: readonly McpToolDefinition[], approvedBy = 'sdk-operator'): string {
+    try {
+      const digest = this.sentinel.approve(server, tools, approvedBy);
+      this.ledger.append('mcp-approved', { server: server.id, approvedBy, digest, tools: tools.map(t => t.name) });
+      return digest;
+    } catch (err) {
+      this.ledger.append('mcp-denied', { server: server.id, code: 'TOOL_POISONING_DETECTED', detail: err instanceof Error ? err.message : 'rejected' });
+      throw err;
+    }
+  }
+
+  verifyMcpTools(server: McpServerIdentity, tools: readonly McpToolDefinition[], toolName?: string): SentinelDecision {
+    const decision = toolName ? this.sentinel.authorizeToolCall(server, tools, toolName) : this.sentinel.verify(server, tools);
+    if (!decision.allowed) {
+      this.ledger.append('mcp-denied', { server: server.id, code: decision.code, ...(toolName ? { tool: toolName } : {}), findings: decision.findings ?? [] });
+    }
+    return decision;
+  }
+
   createRuntime(options: {
     mandate: unknown;
     server: McpServerIdentity;
@@ -149,6 +180,8 @@ export class AgentProofSDK {
     toolExecutor: Executor;
     sandbox?: DockerSandbox;
     autoRepairSecrets?: boolean;
+    remoteExecuteToolExecutor?: boolean;
+    persistToolOutputs?: boolean;
   }): AgentProofRuntime {
     return new AgentProofRuntime({
       mandate: options.mandate,
@@ -170,6 +203,33 @@ export class AgentProofSDK {
       ledger: this.ledger,
       hardened: true,
       autoRepairSecrets: options.autoRepairSecrets ?? true,
+      remoteExecuteToolExecutor: options.remoteExecuteToolExecutor,
+      persistToolOutputs: options.persistToolOutputs,
+    });
+  }
+
+  /** Host-isolated agent session helper: exposes only bounded tool callers and non-trusted memory access. */
+  createAgentSession(options: {
+    runtime: AgentProofRuntime;
+    toolNames: readonly string[];
+    agent: string;
+    taskId: string;
+    capabilityToken?: string;
+    memoryPolicyId?: string;
+    namespace?: string;
+  }) {
+    const tools = this.wrapTools(options.runtime, options.toolNames, {
+      agent: options.agent, taskId: options.taskId, capabilityToken: options.capabilityToken,
+    });
+    const policyId = options.memoryPolicyId ?? 'default-memory';
+    const namespace = options.namespace ?? 'notes';
+    return Object.freeze({
+      tools,
+      rememberAgent: async (content: string, sourceId: string) => {
+        const cred = await this.issueStepCredential({ subject: options.agent, taskId: options.taskId, scopes: ['memory:write'] });
+        return options.runtime.rememberAgent(cred.token, content, sourceId);
+      },
+      readMemory: () => this.memory.read(namespace, { policyId, tenant: this.tenant, session: this.session, principal: options.agent }),
     });
   }
 
@@ -219,7 +279,7 @@ export class AgentProofSDK {
         }));
       };
       const initialTools = await listTools();
-      this.sentinel.approve(options.server, initialTools, options.approvedBy ?? 'sdk-operator');
+      this.approveMcpServer(options.server, initialTools, options.approvedBy ?? 'sdk-operator');
       const runtime = this.createRuntime({
         mandate: options.mandate,
         server: options.server,

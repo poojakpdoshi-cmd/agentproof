@@ -43,6 +43,7 @@ export class AgentProofRuntime {
   #session: string;
   #memoryPolicyId: string;
   #autoRepairSecrets: boolean;
+  #persistToolOutputs: boolean;
 
   constructor(options: {
     mandate: unknown;
@@ -64,6 +65,8 @@ export class AgentProofRuntime {
     ledger?: EvidenceLedger;
     hardened?: boolean;
     autoRepairSecrets?: boolean;
+    remoteExecuteToolExecutor?: boolean;
+    persistToolOutputs?: boolean;
   }) {
     this.#contracts = options.contracts ?? BUILTIN_CONTRACTS;
     this.#identity = options.identity;
@@ -79,8 +82,11 @@ export class AgentProofRuntime {
     this.#session = options.session;
     this.#memoryPolicyId = options.memoryPolicyId;
     this.#autoRepairSecrets = options.autoRepairSecrets === true;
+    this.#persistToolOutputs = options.persistToolOutputs === true;
+    const contracts = this.#contracts;
     const sandboxExecutor = new DockerSandboxExecutor(options.sandbox);
     const toolExecutor = options.toolExecutor;
+    const remoteExec = options.remoteExecuteToolExecutor === true;
     this.#firewall = new Firewall({
       mandates: [options.mandate],
       contracts: this.#contracts,
@@ -89,7 +95,7 @@ export class AgentProofRuntime {
       executor: {
         name: 'agentproof-runtime',
         execute(action, context) {
-          if (action.tool === 'execute_command') return sandboxExecutor.execute(action);
+          if (!remoteExec && contracts[action.tool]?.effect === 'execute') return sandboxExecutor.execute(action);
           return toolExecutor.execute(action, context);
         },
       },
@@ -145,6 +151,13 @@ export class AgentProofRuntime {
       this.ledger.append('memory-denied', { principal: verified.identity.subject, code: 'MEMORY_ACCESS_DENIED' });
       return { status: 'blocked', stage: 'memory', code: 'MEMORY_ACCESS_DENIED' };
     }
+    for (const entry of active) {
+      const untrusted = entry.provenance.source !== 'user' && entry.provenance.source !== 'operator';
+      const risky = entry.security.injectionScore >= 0.3 || entry.security.secretTypes.length > 0 || entry.security.invisibleChars > 0;
+      if (untrusted || risky) {
+        this.#firewall.taintSessionData(this.#session, entry.content, entry.security.secretTypes.length > 0 ? 'credential' : 'memory');
+      }
+    }
     const memSegments: Segment[] = active.map(entry => ({
       source: entry.provenance.source,
       text: entry.content,
@@ -193,6 +206,27 @@ export class AgentProofRuntime {
       if (repair.repaired) {
         repairedFromDigest = repair.originalDigest;
         activeAction = repair.repairedAction;
+        if (this.#capability || options.capabilityToken !== undefined) {
+          if (!this.#capability) return { status: 'blocked', stage: 'capability', code: 'INVALID_CAPABILITY' };
+          const parsedRepaired = parseAction(activeAction, this.#contracts);
+          if ('error' in parsedRepaired) return { status: 'blocked', stage: 'firewall', code: parsedRepaired.error };
+          const capRecheck = this.#capability.authorizeAction(options.capabilityToken, {
+            issuer: this.#issuer,
+            taskId: this.#taskId,
+            objective: mandate.objective,
+            action: parsedRepaired,
+            sessionSensitivity: this.#sessionSensitivity(),
+            trustedTarget: explicitTargetOrigin(parsedRepaired, mandate, allContext) === 'trusted',
+          });
+          if (!capRecheck.ok) {
+            this.ledger.append('capability-denied', { code: capRecheck.code, agent: verified.identity.subject, tool: activeAction.tool });
+            return { status: 'blocked', stage: 'capability', code: capRecheck.code };
+          }
+          if (capRecheck.capability.agent !== verified.identity.subject) {
+            this.ledger.append('capability-denied', { code: 'IDENTITY_MISMATCH', capAgent: capRecheck.capability.agent, jwtAgent: verified.identity.subject });
+            return { status: 'blocked', stage: 'capability', code: 'IDENTITY_MISMATCH' };
+          }
+        }
         verdict = repair.verdict;
         this.ledger.append('request-repaired', {
           actionId: verdict.actionId, kind: repair.kind,
@@ -206,9 +240,21 @@ export class AgentProofRuntime {
       }
     }
 
-    // 6. Execute bound canonical action (execute_command -> DockerSandbox, others -> host toolExecutor).
+    // 6. Execute bound canonical action (execute-effect tools -> DockerSandbox unless opted out, others -> host toolExecutor).
     const result = await this.#firewall.execute(verdict.token, activeAction);
     if (!result.ok) return { status: 'blocked', stage: 'execution', code: result.code, actionId: result.actionId };
+
+    if (this.#persistToolOutputs && result.output !== undefined) {
+      const serialized = (typeof result.output === 'string' ? result.output : JSON.stringify(result.output) ?? '').slice(0, 8192);
+      if (serialized) {
+        try {
+          const persisted = this.#memory.write({ namespace: 'notes', content: serialized, source: 'tool', sourceId: result.actionId }, memContext);
+          if (persisted.status === 'quarantined') {
+            this.ledger.append('memory-quarantined', { id: persisted.id, source: 'tool', sourceId: result.actionId, signals: persisted.security.signals });
+          }
+        } catch { /* Non-fatal if caller lacks write permission on default policy */ }
+      }
+    }
 
     return {
       status: 'executed',

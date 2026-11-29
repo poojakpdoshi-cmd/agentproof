@@ -1,6 +1,7 @@
 import { canonicalPath } from '../paths.ts';
 import { keys, record } from '../validation.ts';
-import { BUILTIN_CONTRACTS } from './contracts.ts';
+import { safeEqual } from './canonical.ts';
+import { BUILTIN_CONTRACTS, canonicalCommand, canonicalEmail, canonicalIdentifier, canonicalUrl } from './contracts.ts';
 import type { Contract } from './contracts.ts';
 import { Firewall } from './firewall.ts';
 import type { ToolAction } from './firewall.ts';
@@ -34,7 +35,11 @@ export function mcpGuard(mandateInput: unknown, options: {
     const tool = record(params) && typeof params.name === 'string' && Object.hasOwn(contracts, params.name) ? params.name : 'unknown';
     const deny = (reason: string, actionId?: string): GuardDecision => ({ allowed: false, reason, tool, ...(actionId ? { actionId } : {}) });
     if (!record(params) || !keys(params, ['name', 'arguments', '_meta'], ['name', 'arguments']) || !record(params.arguments)) return deny('invalid-arguments');
-    if (options.sentinel && pinnedTools) {
+    if (options.sentinel) {
+      if (!pinnedTools) {
+        ledger.append('mcp-sentinel', { server: options.sentinel.server.id, code: 'SERVER_NOT_PINNED', tool: String(params.name) });
+        return deny('sentinel SERVER_NOT_PINNED');
+      }
       const sCheck = options.sentinel.instance.authorizeToolCall(options.sentinel.server, pinnedTools, String(params.name));
       if (!sCheck.allowed) {
         ledger.append('mcp-sentinel', { server: options.sentinel.server.id, code: sCheck.code, tool: String(params.name) });
@@ -47,12 +52,20 @@ export function mcpGuard(mandateInput: unknown, options: {
       const token = meta.progressToken;
       if (Object.hasOwn(meta, 'progressToken') && typeof token !== 'string' && !(typeof token === 'number' && Number.isSafeInteger(token))) return deny('invalid-metadata');
     }
-    // Forward the canonical path the decision was made on, never an alias of it.
+    // Forward the canonical resource the decision was made on, never an alias of it.
     const args = { ...params.arguments };
     const contract = Object.hasOwn(contracts, String(params.name)) ? contracts[String(params.name)] : undefined;
-    if (contract?.resource.kind === 'path') {
-      const canonical = canonicalPath(args[contract.resource.arg]);
-      if (canonical !== null) args[contract.resource.arg] = canonical;
+    if (contract) {
+      const arg = contract.resource.arg;
+      const raw = args[arg];
+      switch (contract.resource.kind) {
+        case 'path': { const c = canonicalPath(raw); if (c !== null) args[arg] = c; break; }
+        case 'url': { const c = canonicalUrl(raw); if (c !== null) args[arg] = c.url + c.query; break; }
+        case 'email': { const c = canonicalEmail(raw); if (c !== null) args[arg] = c; break; }
+        case 'command': { const c = canonicalCommand(raw); if (c !== null) args[arg] = c; break; }
+        case 'identifier': { const c = canonicalIdentifier(raw); if (c !== null) args[arg] = c; break; }
+        case 'principal': { if (typeof raw === 'string' && /^[A-Za-z0-9._@-]{1,256}$/.test(raw)) args[arg] = raw.toLowerCase(); break; }
+      }
     }
     const action: ToolAction = { tool: String(params.name), arguments: args };
     const verdict = firewall.evaluate({ agent: mandate.agent, mandate: mandate.id, session: 'mcp', action });
@@ -83,11 +96,11 @@ export function mcpGuard(mandateInput: unknown, options: {
         }
       } else {
         const verified = sentinelCfg.instance.verify(sentinelCfg.server, rawTools);
-        pinnedTools = rawTools;
         if (!verified.allowed) {
           ledger.append('mcp-sentinel', { server: sentinelCfg.server.id, code: verified.code, findings: verified.findings ?? [] });
           return { ...result, tools: [] };
         }
+        pinnedTools = rawTools;
       }
     }
     return { ...result, tools: result.tools.filter(t => record(t) && typeof t.name === 'string' && visible.has(t.name)) };
@@ -116,7 +129,7 @@ export function mcpGuard(mandateInput: unknown, options: {
     const hosts = new Set([`127.0.0.1:${port}`, `localhost:${port}`]);
     const server = createServer(async (req, res) => {
       const send = (code: number, body: unknown) => res.writeHead(code, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' }).end(JSON.stringify(body));
-      if (!hosts.has(req.headers.host ?? '') || req.headers.authorization !== `Bearer ${token}`) return send(403, { error: 'forbidden' });
+      if (!hosts.has(req.headers.host ?? '') || !safeEqual(req.headers.authorization ?? '', `Bearer ${token}`)) return send(403, { error: 'forbidden' });
       if (req.method === 'GET' && req.url === '/pending') return send(200, [...held.entries()].map(([id, h]) => ({ actionId: id, tool: h.tool, arguments: redactValue(h.action.arguments), reasons: h.reasons })));
       if (req.method !== 'POST' || req.url !== '/decide') return send(404, { error: 'not found' });
       let raw = '';

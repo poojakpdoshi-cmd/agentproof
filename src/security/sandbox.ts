@@ -65,7 +65,10 @@ type ProcessResult = { code: number | null; stdout: string; stderr: string; time
 function execute(binary: string, args: readonly string[], options: { input?: string; timeoutMs: number; outputBytes: number; onLimit?: () => void }): Promise<ProcessResult> {
   return new Promise(resolve => {
     let stdout = '', stderr = '', timedOut = false, overflow = false, settled = false;
-    const child = spawn(binary, args, { shell: false, windowsHide: true, stdio: ['pipe', 'pipe', 'pipe'], env: { PATH: process.env.PATH ?? '' } });
+    const env: Record<string, string> = { PATH: process.env.PATH ?? '' };
+    if (process.env.SystemRoot) env.SystemRoot = process.env.SystemRoot;
+    if (process.env.DOCKER_HOST) env.DOCKER_HOST = process.env.DOCKER_HOST;
+    const child = spawn(binary, args, { shell: false, windowsHide: true, stdio: ['pipe', 'pipe', 'pipe'], env });
     const finish = (result: Omit<ProcessResult, 'stdout' | 'stderr' | 'timedOut' | 'overflow'>) => {
       if (settled) return;
       settled = true;

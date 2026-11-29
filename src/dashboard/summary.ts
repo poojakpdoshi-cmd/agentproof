@@ -45,7 +45,7 @@ export function summarize(entries: readonly Entry[], verification: VerifyResult,
     if (e.type === 'identity-denied') { identityDenials++; securityEvents.push({ seq: e.seq, ts: e.ts, boundary: 'identity', code: String(d.code ?? 'DENIED'), detail: `tool ${d.tool ?? 'unknown'}` }); }
     if (e.type === 'capability-denied') { capabilityDenials++; securityEvents.push({ seq: e.seq, ts: e.ts, boundary: 'ibact', code: String(d.code ?? 'DENIED'), detail: `agent ${d.agent ?? d.capAgent ?? 'unknown'} -> ${d.tool ?? 'delegation'}` }); }
     if (e.type === 'mcp-denied' || e.type === 'mcp-sentinel') { mcpAlerts++; securityEvents.push({ seq: e.seq, ts: e.ts, boundary: 'mcp-sentinel', code: String(d.code ?? 'QUARANTINED'), detail: `server ${d.server ?? 'unknown'}` }); }
-    if (e.type === 'memory-denied') { memoryAlerts++; securityEvents.push({ seq: e.seq, ts: e.ts, boundary: 'memory-guard', code: String(d.code ?? 'DENIED'), detail: `principal ${d.principal ?? 'unknown'}` }); }
+    if (e.type === 'memory-denied' || e.type === 'memory-quarantined') { memoryAlerts++; securityEvents.push({ seq: e.seq, ts: e.ts, boundary: 'memory-guard', code: String(d.code ?? (e.type === 'memory-quarantined' ? 'QUARANTINED' : 'DENIED')), detail: `${d.principal ?? d.source ?? 'unknown'} (${e.type})` }); }
     if (e.type === 'request-repaired') { requestsRepaired++; securityEvents.push({ seq: e.seq, ts: e.ts, boundary: 'request-repair', code: String(d.kind ?? 'REPAIRED'), detail: `action ${d.actionId ?? 'unknown'}` }); }
   }
   const all = [...rows.values()];

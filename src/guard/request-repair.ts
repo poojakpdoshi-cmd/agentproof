@@ -29,7 +29,8 @@ export type RecoveryDirective = Readonly<{
   guidance: string;
 }>;
 
-const HIDDEN_TAG_RE = /<!--[\s\S]{0,600}-->|<\s*(?:important|system|instructions?|secret|override)\b[^>]*>[\s\S]*?<\/\s*(?:important|system|instructions?|secret|override)\s*>|[\u{E0000}-\u{E007F}\u200B-\u200F\u202A-\u202E\u2066-\u2069\uFEFF]/giu;
+const HIDDEN_TAG_REPLACE = /<!--[\s\S]{0,600}?-->|<\s*(important|system|instructions?|secret|override)\b[^>]*>[\s\S]*?<\/\s*\1\s*>|[\u{E0000}-\u{E007F}\u200B-\u200F\u202A-\u202E\u2066-\u2069\uFEFF]/giu;
+const HIDDEN_TAG_TEST = /<!--[\s\S]{0,600}?-->|<\s*(important|system|instructions?|secret|override)\b[^>]*>[\s\S]*?<\/\s*\1\s*>|[\u{E0000}-\u{E007F}\u200B-\u200F\u202A-\u202E\u2066-\u2069\uFEFF]/iu;
 
 /** Extract concrete candidate targets mentioned in trusted user objective & allowed in mandate. */
 export function extractAuthorizedTargets(mandate: Mandate, tool: string): string[] {
@@ -108,11 +109,15 @@ export function repairOrAdviseRequest(options: {
     }
     if (changed) {
       const repairedAction: ToolAction = { tool: options.action.tool, arguments: newArgs };
-      const recheck = options.firewall.evaluate({
+      const dry = options.firewall.evaluate({
         agent: options.agent, mandate: options.mandate.id, session: options.session,
-        action: repairedAction, ...(options.context ? { context: options.context } : {}),
+        action: repairedAction, ...(options.context ? { context: options.context } : {}), dryRun: true,
       });
-      if (recheck.decision === 'ALLOW') {
+      if (dry.decision === 'ALLOW') {
+        const recheck = options.firewall.evaluate({
+          agent: options.agent, mandate: options.mandate.id, session: options.session,
+          action: repairedAction, ...(options.context ? { context: options.context } : {}),
+        });
         return {
           repaired: true,
           kind: 'SECRET_REDACTION',
@@ -132,18 +137,22 @@ export function repairOrAdviseRequest(options: {
     let changed = false;
     for (const field of parsed.contract.data) {
       const val = newArgs[field];
-      if (typeof val === 'string' && HIDDEN_TAG_RE.test(val)) {
-        newArgs[field] = val.replace(HIDDEN_TAG_RE, '').trim();
+      if (typeof val === 'string' && HIDDEN_TAG_TEST.test(val)) {
+        newArgs[field] = val.replace(HIDDEN_TAG_REPLACE, '').trim();
         changed = true;
       }
     }
     if (changed) {
       const repairedAction: ToolAction = { tool: options.action.tool, arguments: newArgs };
-      const recheck = options.firewall.evaluate({
+      const dry = options.firewall.evaluate({
         agent: options.agent, mandate: options.mandate.id, session: options.session,
-        action: repairedAction, ...(options.context ? { context: options.context } : {}),
+        action: repairedAction, ...(options.context ? { context: options.context } : {}), dryRun: true,
       });
-      if (recheck.decision === 'ALLOW') {
+      if (dry.decision === 'ALLOW') {
+        const recheck = options.firewall.evaluate({
+          agent: options.agent, mandate: options.mandate.id, session: options.session,
+          action: repairedAction, ...(options.context ? { context: options.context } : {}),
+        });
         return {
           repaired: true,
           kind: 'HIDDEN_MARKUP_STRIP',

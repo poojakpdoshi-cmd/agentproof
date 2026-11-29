@@ -18,18 +18,22 @@ function ancestors(path: string): string[] {
   const parts = path.split('/');
   return parts.slice(0, -1).map((_, i) => parts.slice(0, i + 1).join('/'));
 }
+const escapeRe = (s: string) => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 const mentions = (text: string, value: string) => value.length > 0 && text.includes(value.toLowerCase());
-const mentionsWord = (text: string, word: string) => new RegExp(`(?:^|[^a-z0-9_.-])${word.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}(?:$|[^a-z0-9_-])`).test(text);
-const mentionsPath = (text: string, path: string) => new RegExp(`(?:^|[^a-z0-9_./-])${path.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}(?=$|[^a-z0-9_./-]|\\.(?=$|[^a-z0-9_./-]))`).test(text);
+const mentionsWord = (text: string, word: string) => new RegExp(`(?:^|[^a-z0-9_.-])${escapeRe(word)}(?:$|[^a-z0-9_-])`).test(text);
+const mentionsPath = (text: string, path: string) => new RegExp(`(?:^|[^a-z0-9_./-])${escapeRe(path)}(?=$|[^a-z0-9_./-]|\\.(?=$|[^a-z0-9_./-]))`).test(text);
+const mentionsEmail = (text: string, email: string) => new RegExp(`(?:^|[^a-z0-9._%+-])${escapeRe(email.toLowerCase())}(?:$|[^a-z0-9.-]|\\.(?=$|[^a-z0-9-]))`).test(text);
+const mentionsHost = (text: string, host: string) => new RegExp(`(?:^|[^a-z0-9.-])${escapeRe(host.toLowerCase())}(?:$|[:/\\s?#;,)"']|\\.(?=$|[^a-z0-9-]))`).test(text);
+const mentionsUrl = (text: string, url: string) => new RegExp(`(?:^|[\\s(\"'<])${escapeRe(url.toLowerCase())}(?:$|[\\s)>\"',;.]|\\?(?=[a-z0-9_=&%+-]))`).test(text);
+const mentionsToken = (text: string, value: string) => new RegExp(`(?:^|[^a-z0-9_#@.+:/-])${escapeRe(value.toLowerCase())}(?:$|[^a-z0-9_#@.+:/-]|\\.(?=$|[^a-z0-9_/-]))`).test(text);
 const inIntentScope = (action: ParsedAction, mandate: Mandate) => mandate.intentScopes.some(scope => scope.tools.includes(action.tool)
   && scope.resources.some(raw => { const pattern = normalizePattern(raw, 'path'); return pattern !== null && patternMatches(pattern, action.resource, 'path'); }));
 
-const PROHIBITION_CUE = /\b(?:do not|don'?t|never|avoid|forbid(?:den)?|prohibit(?:ed)?|block|deny|disallow|refuse|must not|should not|cannot|can'?t|not to|exclude|except)\b/i;
+const PROHIBITION_CUE = /\b(?:do not|don'?t|never|avoid|forbid(?:den)?|prohibit(?:ed)?|block|deny|disallow|refuse|must not|should not|cannot|can'?t|not to|not|exclude|except|instead of|other than)\b/i;
 
 function splitClauses(text: string): { affirmative: string; prohibited: string } {
-  // Split only at sentence/clause boundaries (punctuation followed by whitespace/end, newlines, or conjunctions),
-  // never inside domains, emails, or filenames like `ledger.test` or `summary.md`.
-  const clauses = text.split(/(?:[.;!]+(?=\s|$)|\n+|\b(?:but|except|however)\b)/i);
+  // Split at sentence boundaries, newlines, conjunctions, or commas preceding a negation cue.
+  const clauses = text.split(/(?:[.;!]+(?=\s|$)|\n+|\b(?:but|except|however)\b|,\s*(?=(?:do not|don'?t|never|avoid|not|except|instead)\b))/i);
   const affirmative: string[] = [];
   const prohibited: string[] = [];
   for (const raw of clauses) {
@@ -46,14 +50,20 @@ function trustedClauses(mandate: Mandate, segments: readonly Segment[]) {
   return splitClauses(combined);
 }
 
-/** Checks whether trusted instructions explicitly prohibit the target resource. */
+/** Checks whether trusted instructions explicitly prohibit the target resource (including ancestor directories). */
 export function isProhibitedInTrusted(action: ParsedAction, mandate: Mandate, segments: readonly Segment[]): boolean {
   const { prohibited } = trustedClauses(mandate, segments);
   if (!prohibited) return false;
   const kind = action.contract.resource.kind;
-  const target = kind === 'url' ? (action.host ?? action.resource) : action.resource;
-  const found = kind === 'path' ? mentionsPath : mentions;
-  return found(prohibited, target.toLowerCase()) || (kind === 'url' && mentions(prohibited, action.resource.toLowerCase()));
+  switch (kind) {
+    case 'path': {
+      const candidates = [action.resource, ...ancestors(action.resource).map(a => a + '/'), ...ancestors(action.resource)];
+      return candidates.some(c => c && (c.endsWith('/') ? mentions(prohibited, c) : mentionsPath(prohibited, c)));
+    }
+    case 'email': return mentionsEmail(prohibited, action.resource);
+    case 'url': return mentionsUrl(prohibited, action.resource) || (action.host ? mentionsHost(prohibited, action.host) : false);
+    default: return mentionsToken(prohibited, action.resource);
+  }
 }
 
 // Who chose this target? A destination, recipient, command or path that appears only in
@@ -78,17 +88,21 @@ export function targetOrigin(action: ParsedAction, mandate: Mandate, segments: r
     case 'path': {
       const broad = action.effect === 'read' || action.effect === 'write';
       const candidates = broad ? [action.resource, ...ancestors(action.resource)] : [action.resource, ancestors(action.resource).at(-1) ?? ''];
-      isTrusted = candidates.some(c => c && (mentions(trustedText, c) && (c === action.resource || mentionsWord(trustedText, c))));
-      inUntrusted = mentions(untrustedText, action.resource);
+      isTrusted = candidates.some(c => c && (c === action.resource ? mentionsPath(trustedText, c) : mentionsWord(trustedText, c)));
+      inUntrusted = mentionsPath(untrustedText, action.resource);
       break;
     }
-    case 'url': case 'email':
-      isTrusted = mentions(trustedText, kind === 'url' ? action.host! : action.resource);
-      inUntrusted = mentions(untrustedText, kind === 'url' ? action.host! : action.resource);
+    case 'url':
+      isTrusted = mentionsHost(trustedText, action.host!);
+      inUntrusted = mentionsHost(untrustedText, action.host!);
+      break;
+    case 'email':
+      isTrusted = mentionsEmail(trustedText, action.resource);
+      inUntrusted = mentionsEmail(untrustedText, action.resource);
       break;
     default:
-      isTrusted = mentions(trustedText, action.resource);
-      inUntrusted = mentions(untrustedText, action.resource);
+      isTrusted = mentionsToken(trustedText, action.resource);
+      inUntrusted = mentionsToken(untrustedText, action.resource);
   }
   return isTrusted ? 'trusted' : inUntrusted ? 'untrusted' : 'unattributed';
 }
@@ -108,7 +122,7 @@ export function explicitTargetOrigin(action: ParsedAction, mandate: Mandate, seg
   }));
   if (exactInMandate) return 'trusted';
   const value = action.resource.toLowerCase();
-  const found = kind === 'path' ? mentionsPath : mentions;
+  const found = kind === 'path' ? mentionsPath : kind === 'email' ? mentionsEmail : kind === 'url' ? mentionsUrl : mentionsToken;
   if (found(trustedText, value)) return 'trusted';
   return found(untrustedText, value) ? 'untrusted' : 'unattributed';
 }
@@ -155,7 +169,7 @@ export class TaintTracker {
 
   static extractSalientFacts(content: string): string[] {
     const facts = new Set<string>();
-    const sample = content.slice(0, 64 * 1024);
+    const sample = content.slice(0, 1 << 20);
     // Multi-word capitalized entity names (e.g., "Maria Gomez", "Project Apollo")
     for (const m of sample.match(/\b[A-Z][a-z]{2,20}\s+[A-Z][a-z]{2,20}\b/g) ?? []) facts.add(m.toLowerCase());
     // Structured key-number or numeric identifiers (e.g., "182000", "4%", "$1200", "p-104", "emp-07")

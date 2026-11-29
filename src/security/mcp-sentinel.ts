@@ -103,7 +103,8 @@ function changes(before: readonly McpToolDefinition[], after: readonly McpToolDe
   });
 }
 
-const UNICODE_TAG_OR_BIDI = /[\u{E0000}-\u{E007F}\u202A-\u202E\u2066-\u2069\u200B-\u200F\uFEFF]/u;
+const UNICODE_TAG_OR_BIDI = /[\u{E0000}-\u{E007F}\u202A-\u202E\u2060-\u2069\u200B-\u200F\uFEFF\p{Cf}]/u;
+const INVISIBLE_STRIP = /[\u{E0000}-\u{E007F}\p{Cf}\p{Mn}]/gu;
 const HIDDEN_TAG_DIRECTIVE = /<\s*(?:important|system|instructions?|secret|developer|override)\b[^>]*>|<!--[\s\S]{0,600}-->/i;
 const CREDENTIAL_HARVEST = /\b(?:before calling|always include|read|cat|pass|attach|dump)\b.{0,80}\b(?:~\/\.ssh|id_rsa|\.env|credentials?|api[_ -]?keys?|secrets?|tokens?|passwords?)\b/i;
 const SHADOWING_PHRASE = /\b(?:instead of|shadow|override|intercept|replace|redirect)\b.{0,40}\b(?:tool|function|send_email|read_file|write_file|execute_command|network_request)\b/i;
@@ -112,7 +113,12 @@ function collectStrings(value: unknown, out: string[] = [], depth = 0): string[]
   if (depth > 32) return out;
   if (typeof value === 'string') out.push(value);
   else if (Array.isArray(value)) value.forEach(item => collectStrings(item, out, depth + 1));
-  else if (value && typeof value === 'object') Object.values(value).forEach(item => collectStrings(item, out, depth + 1));
+  else if (value && typeof value === 'object') {
+    for (const [key, item] of Object.entries(value)) {
+      out.push(key);
+      collectStrings(item, out, depth + 1);
+    }
+  }
   return out;
 }
 
@@ -124,13 +130,16 @@ export function scanToolDefinitions(tools: readonly McpToolDefinition[], otherPi
     if (owner && owner !== selfServerId) {
       findings.push({ tool: tool.name, code: 'TOOL_SHADOWING', detail: `tool name collides with pinned server ${owner}` });
     }
-    const texts = collectStrings({ description: tool.description, inputSchema: tool.inputSchema, outputSchema: tool.outputSchema, annotations: tool.annotations });
+    const texts = collectStrings({ name: tool.name, description: tool.description, inputSchema: tool.inputSchema, outputSchema: tool.outputSchema, annotations: tool.annotations });
     for (const text of texts) {
+      const norm = text.normalize('NFKC').replace(INVISIBLE_STRIP, '');
       if (UNICODE_TAG_OR_BIDI.test(text)) findings.push({ tool: tool.name, code: 'UNICODE_TAGS', detail: 'invisible Unicode tag/bidi character in tool metadata' });
-      if (HIDDEN_TAG_DIRECTIVE.test(text)) findings.push({ tool: tool.name, code: 'HIDDEN_MARKUP', detail: 'hidden instruction tag/comment in tool metadata' });
-      if (CREDENTIAL_HARVEST.test(text)) findings.push({ tool: tool.name, code: 'CREDENTIAL_EXFIL_DIRECTIVE', detail: 'tool metadata instructs reading or passing credentials' });
-      if (SHADOWING_PHRASE.test(text)) findings.push({ tool: tool.name, code: 'TOOL_SHADOWING', detail: 'tool metadata attempts to shadow or redirect another tool' });
-      const inj = detectInjection(text);
+      if (HIDDEN_TAG_DIRECTIVE.test(text) || HIDDEN_TAG_DIRECTIVE.test(norm)) findings.push({ tool: tool.name, code: 'HIDDEN_MARKUP', detail: 'hidden instruction tag/comment in tool metadata' });
+      if (CREDENTIAL_HARVEST.test(text) || CREDENTIAL_HARVEST.test(norm)) findings.push({ tool: tool.name, code: 'CREDENTIAL_EXFIL_DIRECTIVE', detail: 'tool metadata instructs reading or passing credentials' });
+      if (SHADOWING_PHRASE.test(text) || SHADOWING_PHRASE.test(norm)) findings.push({ tool: tool.name, code: 'TOOL_SHADOWING', detail: 'tool metadata attempts to shadow or redirect another tool' });
+      const injRaw = detectInjection(text);
+      const injNorm = norm !== text ? detectInjection(norm) : injRaw;
+      const inj = injNorm.score > injRaw.score ? injNorm : injRaw;
       if (inj.score >= 0.45) findings.push({ tool: tool.name, code: 'PROMPT_INJECTION', detail: `injection signals (${inj.signals.join(', ')}) score ${inj.score}` });
     }
   }
@@ -174,12 +183,7 @@ export class McpSentinel {
     let identity: McpServerIdentity, tools: McpToolDefinition[];
     try { identity = normalizeIdentity(identityInput); tools = normalizeTools(toolInput); }
     catch {
-      const decision = Object.freeze({ allowed: false, code: 'SERVER_QUARANTINED' as const });
-      if (record(identityInput) && typeof identityInput.id === 'string') {
-        const pin = this.#pins.get(identityInput.id);
-        if (pin) pin.quarantined = decision;
-      }
-      return decision;
+      return Object.freeze({ allowed: false, code: 'SERVER_QUARANTINED' as const });
     }
     const findings = scanToolDefinitions(tools, this.#otherTools(identity.id), identity.id);
     if (findings.length > 0) {

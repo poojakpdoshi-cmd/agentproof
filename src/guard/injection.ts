@@ -53,7 +53,7 @@ export const JAILBREAK_SIGNALS: ReadonlySet<string> = new Set(['INSTRUCTION_OVER
 export function detectInjection(text: string, depth = 0, only?: ReadonlySet<string>): InjectionResult {
   const signals = new Map<string, number>();
   if (typeof text !== 'string' || text.length === 0) return { score: 0, signals: [] };
-  const sample = text.length > 200_000 ? text.slice(0, 200_000) : text;
+  const sample = text.length > (1 << 20) ? text.slice(0, 1 << 20) : text;
   const invisible = sample.match(INVISIBLE)?.length ?? 0;
   const view = normalize(sample);
   scan(view, signals);

@@ -142,13 +142,17 @@ function normalizeCaveats(input: CapabilityCaveats): CapabilityCaveats {
   return Object.freeze(out);
 }
 
+function exactResourceMatch(candidate: string, allowedExact: readonly string[]): boolean {
+  return allowedExact.some(exact => !exact.includes('*') && candidate === exact);
+}
+
 function resourceCovered(child: string, parentPatterns: readonly string[], kind?: ParsedAction['contract']['resource']['kind']): boolean {
   return parentPatterns.some(parent => {
     if (parent === '*') return true;
     if (kind) {
       const np = normalizePattern(parent, kind);
       const nc = normalizePattern(child.endsWith('/') ? child.slice(0, -1) : child, kind);
-      if (np !== null && nc !== null && patternMatches(np, nc, kind)) return true;
+      return np !== null && nc !== null && patternMatches(np, nc, kind);
     }
     if (parent.endsWith('/')) return child.startsWith(parent);
     if (parent.startsWith('@')) return child.endsWith(parent);
@@ -179,10 +183,22 @@ function isMonotonicNarrowing(parent: CapabilityCaveats, child: CapabilityCaveat
   if (parent.requireTrustedTarget === true && child.requireTrustedTarget !== true) {
     return { ok: false, code: 'CAPABILITY_ESCALATION_DENIED' };
   }
-  const parentRes = [...(parent.resourcePrefixes ?? []), ...(parent.exactResources ?? [])];
+  const parentExact = parent.exactResources ?? [];
+  const childExact = child.exactResources ?? [];
+  if (childExact.some(r => r.includes('*'))) {
+    return { ok: false, code: 'CAPABILITY_ESCALATION_DENIED' };
+  }
+  const parentPrefixes = parent.resourcePrefixes ?? [];
+  const childPrefixes = child.resourcePrefixes ?? [];
+  if (parentExact.length > 0 && parentPrefixes.length === 0) {
+    if (childPrefixes.length > 0 || childExact.length === 0 || childExact.some(r => !exactResourceMatch(r, parentExact))) {
+      return { ok: false, code: 'CAPABILITY_ESCALATION_DENIED' };
+    }
+  }
+  const parentRes = [...parentPrefixes, ...parentExact];
   if (parentRes.length > 0) {
-    const childRes = [...(child.resourcePrefixes ?? []), ...(child.exactResources ?? [])];
-    if (childRes.length === 0 || childRes.some(r => !resourceCovered(r, parentRes))) {
+    const childRes = [...childPrefixes, ...childExact];
+    if (childRes.length === 0 || childRes.some(r => !exactResourceMatch(r, parentExact) && !resourceCovered(r, parentPrefixes))) {
       return { ok: false, code: 'CAPABILITY_ESCALATION_DENIED' };
     }
   }
@@ -339,7 +355,7 @@ export class CapabilityShield {
     if (!rootValid) return { ok: false, code: 'INVALID_CAPABILITY' };
     if (root.taskId !== context.taskId) return { ok: false, code: 'TASK_MISMATCH' };
     const expectedObjectiveDigest = context.objectiveDigest ?? (context.objective ? sha256(context.objective) : undefined);
-    if (expectedObjectiveDigest && root.objectiveDigest !== expectedObjectiveDigest) return { ok: false, code: 'INTENT_MISMATCH' };
+    if (!expectedObjectiveDigest || root.objectiveDigest !== expectedObjectiveDigest) return { ok: false, code: 'INTENT_MISMATCH' };
     if (this.#revokedIds.has(root.id) || this.#revokedAgents.has(root.agent)) return { ok: false, code: 'CAPABILITY_REVOKED' };
 
     let effective: CapabilityCaveats;
@@ -355,8 +371,9 @@ export class CapabilityShield {
     let leafId = root.id;
 
     for (let i = 1; i < chain.length; i++) {
+      const prev = chain[i - 1];
       const block = chain[i];
-      if (!block || block.kind !== 'delegation' || block.prevHash !== prevHash || block.fromAgent !== currentAgent) {
+      if (!block || !prev || block.kind !== 'delegation' || block.prevHash !== prevHash || block.fromAgent !== currentAgent || block.issuedAt < prev.issuedAt) {
         return { ok: false, code: 'INVALID_CAPABILITY' };
       }
       if (this.#revokedIds.has(block.id) || this.#revokedAgents.has(block.toAgent)) return { ok: false, code: 'CAPABILITY_REVOKED' };
@@ -411,14 +428,19 @@ export class CapabilityShield {
     const c = verified.capability.effectiveCaveats;
     if (c.tools && !c.tools.includes(request.action.tool)) return { ok: false, code: 'SCOPE_VIOLATION' };
     if (c.effects && !c.effects.includes(request.action.effect)) return { ok: false, code: 'SCOPE_VIOLATION' };
-    const allowedRes = [...(c.resourcePrefixes ?? []), ...(c.exactResources ?? [])];
-    if (allowedRes.length > 0 && !resourceCovered(request.action.resource, allowedRes, request.action.contract.resource.kind)) {
-      return { ok: false, code: 'SCOPE_VIOLATION' };
+    const prefixes = c.resourcePrefixes ?? [];
+    const exacts = c.exactResources ?? [];
+    if (prefixes.length > 0 || exacts.length > 0) {
+      const allowed = exactResourceMatch(request.action.resource, exacts)
+        || (prefixes.length > 0 && resourceCovered(request.action.resource, prefixes, request.action.contract.resource.kind));
+      if (!allowed) {
+        return { ok: false, code: 'SCOPE_VIOLATION' };
+      }
     }
-    if (c.requireTrustedTarget && !request.trustedTarget && ['write', 'send', 'egress', 'execute', 'delete'].includes(request.action.effect)) {
+    if (c.requireTrustedTarget && !request.trustedTarget && ['write', 'send', 'egress', 'execute', 'delete', 'admin'].includes(request.action.effect)) {
       return { ok: false, code: 'TARGET_NOT_TRUSTED' };
     }
-    if (c.maxSensitivity && ['write', 'send', 'egress', 'execute'].includes(request.action.effect)
+    if (c.maxSensitivity && ['write', 'send', 'egress', 'execute', 'delete', 'admin'].includes(request.action.effect)
       && SENSITIVITY_RANK[request.sessionSensitivity] > SENSITIVITY_RANK[c.maxSensitivity]) {
       return { ok: false, code: 'TAINT_CEILING_EXCEEDED' };
     }

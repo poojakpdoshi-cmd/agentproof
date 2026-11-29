@@ -63,9 +63,10 @@ export function patternMatches(pattern: string, resource: string, kind: Resource
     case 'email': return pattern.startsWith('@') ? resource.endsWith(pattern) : resource === pattern;
     case 'command': {
       if (!pattern.endsWith(' *')) return resource === pattern;
-      // Prefix grants never cover chained or substituted commands.
+      // Prefix grants never cover chained, newline-separated, or substituted commands.
       const prefix = pattern.slice(0, -2);
-      return !/[;&|`<>]|\$\(/.test(resource) && (resource === prefix || resource.startsWith(prefix + ' '));
+      return !/[;&|`<>]|\$\(|[\r\n]/.test(prefix) && !/[;&|`<>]|\$\(|[\r\n]/.test(resource)
+        && (resource === prefix || resource.startsWith(prefix + ' '));
     }
     case 'principal': return resource === pattern;
     case 'identifier': return pattern.endsWith('*') ? resource.startsWith(pattern.slice(0, -1)) : resource === pattern;
@@ -82,10 +83,15 @@ function parseRule(value: unknown, index: number, contracts: Record<string, Cont
   }
   const tools = value.tools.includes('*') ? ['*'] : value.tools;
   for (const tool of tools) if (tool !== '*' && !Object.hasOwn(contracts, tool)) throw new Error(`Unknown tool in ${kind} rule ${index}`);
-  // Every named tool must understand every pattern; '*' tools apply patterns per kind.
+  // Every named tool must understand every pattern; '*' tools must match at least one registered contract kind.
+  const kinds = [...new Set(Object.values(contracts).map(c => c.resource.kind))];
   if (!tools.includes('*')) {
     for (const tool of tools) for (const pattern of value.resources) {
       if (normalizePattern(pattern, contracts[tool].resource.kind) === null) throw new Error(`Invalid resource in ${kind} rule ${index}`);
+    }
+  } else {
+    for (const pattern of value.resources) {
+      if (!kinds.some(k => normalizePattern(pattern, k) !== null)) throw new Error(`Invalid wildcard resource in ${kind} rule ${index}`);
     }
   }
   return Object.freeze({ id: (value.id as string | undefined) ?? `${kind}-${index}`, tools: Object.freeze([...tools]),

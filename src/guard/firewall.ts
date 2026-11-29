@@ -18,7 +18,7 @@ import type { Factor, RiskLevel } from './risk.ts';
 
 export type DecisionKind = 'ALLOW' | 'BLOCK' | 'REQUIRE_APPROVAL';
 export type ToolAction = { tool: string; arguments: Record<string, unknown> };
-export type EvaluateRequest = { agent: string; mandate: string; session?: string; action: unknown; context?: unknown };
+export type EvaluateRequest = { agent: string; mandate: string; session?: string; action: unknown; context?: unknown; dryRun?: boolean };
 export type Verdict = Readonly<{
   actionId: string; decision: DecisionKind; risk: Readonly<{ score: number; level: RiskLevel; factors: readonly Factor[] }>;
   reasons: readonly string[]; threats: readonly string[]; policyId: string; ruleId?: string; tool: string; effect?: string;
@@ -132,10 +132,15 @@ export class Firewall {
   observe(sessionId: string, source: Segment['source'], text: string, sensitive: string | false = false): { secrets: number; injection: string[] } {
     const session = this.#session(sessionId);
     if (!trusted(source)) session.observed.push(Object.freeze({ source, text: text.slice(0, 64 * 1024) }));
-    if (session.observed.length > 64) session.observed.shift();
+    if (session.observed.length > 256) session.observed.shift();
     if (sensitive) session.taint.addSensitive(text, sensitive);
     const secrets = session.taint.addSecrets(text);
     return { secrets, injection: trusted(source) ? [] : detectInjection(text).signals };
+  }
+
+  /** Taint session directly from external sources (e.g. non-public MemoryGuard entries). */
+  taintSessionData(sessionId: string, text: string, label: string): void {
+    this.#session(sessionId).taint.addSensitive(text, label);
   }
 
   // Synchronous, local-only decision. No await between policy checks and counter updates.
@@ -165,7 +170,7 @@ export class Firewall {
       return this.#record(verdict, request, parsed, mandate);
     };
 
-    if (!record(req) || !keys(req, ['agent', 'mandate', 'session', 'action', 'context'], ['agent', 'mandate', 'action'])
+    if (!record(req) || !keys(req, ['agent', 'mandate', 'session', 'action', 'context', 'dryRun'], ['agent', 'mandate', 'action'])
       || typeof req.agent !== 'string') { reasons.push('INVALID_REQUEST'); return finish('BLOCK'); }
     if (!mandate) { reasons.push('UNKNOWN_MANDATE'); return finish('BLOCK'); }
     if (req.agent !== mandate.agent) { reasons.push('IDENTITY_MISMATCH'); return finish('BLOCK'); }
@@ -175,7 +180,7 @@ export class Firewall {
     const segments: Segment[] = [];
     if (Object.hasOwn(req, 'context')) {
       if (!Array.isArray(req.context) || req.context.length > 256 || !req.context.every(s => record(s) && keys(s, ['source', 'text', 'id'], ['source', 'text'])
-        && SOURCES.includes(s.source as Segment['source']) && typeof s.text === 'string' && s.text.length <= 256 * 1024)) {
+        && SOURCES.includes(s.source as Segment['source']) && typeof s.text === 'string' && s.text.length <= (1 << 20))) {
         reasons.push('INVALID_REQUEST'); return finish('BLOCK');
       }
       segments.push(...(req.context as Segment[]));
@@ -183,14 +188,25 @@ export class Firewall {
     const parsed = parseAction(rawAction, this.#contracts);
     if ('error' in parsed) { reasons.push(parsed.error); return finish('BLOCK'); }
     const session = this.#session(sessionId);
-    // Analysis window: newest context first, bounded to 1 MiB so cost per decision is bounded.
+    // Analysis window: reserve up to 512 KiB for explicit request segments (trusted intent/memory)
+    // so untrusted session observations cannot starve user instructions/prohibitions out of budget.
+    const trustedExplicit = segments.filter(s => trusted(s.source));
+    const untrustedExplicit = segments.filter(s => !trusted(s.source));
     const context: Segment[] = [];
-    let budget = 1 << 20;
-    for (const segment of [...segments, ...session.observed].reverse()) {
-      if (budget <= 0) break;
-      context.unshift(segment.text.length > budget ? { ...segment, text: segment.text.slice(-budget) } : segment);
-      budget -= segment.text.length;
+    let trustedBudget = 512 * 1024;
+    for (const segment of trustedExplicit) {
+      if (trustedBudget <= 0) break;
+      context.push(segment.text.length > trustedBudget ? { ...segment, text: segment.text.slice(0, trustedBudget) } : segment);
+      trustedBudget -= segment.text.length;
     }
+    let untrustedBudget = (1 << 20) - ((512 * 1024) - trustedBudget);
+    const untrustedWindow: Segment[] = [];
+    for (const segment of [...untrustedExplicit, ...session.observed].reverse()) {
+      if (untrustedBudget <= 0) break;
+      untrustedWindow.unshift(segment.text.length > untrustedBudget ? { ...segment, text: segment.text.slice(-untrustedBudget) } : segment);
+      untrustedBudget -= segment.text.length;
+    }
+    context.push(...untrustedWindow);
 
     // 1. Deterministic authorization: explicit deny > protected scope > allow rules. Deny by default.
     const denied = mandate.deny.find(rule => ruleMatches(rule, parsed));
@@ -199,8 +215,8 @@ export class Firewall {
     const scope = protectedScope(mandate, parsed);
     let forceApproval = false;
     const metadata = parsed.effect === 'read' ? mandate.classifications.find(c => {
-      const pattern = normalizePattern(c.resource, 'path');
-      return pattern !== null && patternMatches(pattern, parsed.resource, 'path');
+      const pattern = normalizePattern(c.resource, parsed.contract.resource.kind);
+      return pattern !== null && patternMatches(pattern, parsed.resource, parsed.contract.resource.kind);
     }) : undefined;
     if (metadata && (metadata.class !== 'public' || metadata.confidence < 0.8)) {
       forceApproval = true;
@@ -234,11 +250,12 @@ export class Firewall {
       reasons.push('PROHIBITED_TARGET');
       factors.push({ code: 'PROHIBITED_TARGET', points: 70, detail: 'target was explicitly prohibited by trusted instructions' });
     }
+    const readOnlyNetwork = parsed.tool === 'network_request' && typeof parsed.arguments.body !== 'string'
+      && ['GET', 'HEAD', undefined].includes(parsed.arguments.method as string | undefined)
+      && !(hardened && parsed.hasQuery);
     if (origin === 'untrusted') factors.push({ code: 'TARGET_FROM_UNTRUSTED', points: WEIGHTS.targetFromUntrusted(parsed.effect), detail: 'target appears only in untrusted content' });
     else if (origin === 'unattributed' && WEIGHTS.unattributedTarget(parsed.effect) > 0) {
-      const readOnlyNet = parsed.tool === 'network_request' && typeof parsed.arguments.body !== 'string'
-        && ['GET', 'HEAD', undefined].includes(parsed.arguments.method as string | undefined);
-      const pts = hardened && !readOnlyNet && (parsed.effect === 'send' || parsed.effect === 'egress') ? 40 : WEIGHTS.unattributedTarget(parsed.effect);
+      const pts = hardened && !readOnlyNetwork && (parsed.effect === 'send' || parsed.effect === 'egress') ? 40 : WEIGHTS.unattributedTarget(parsed.effect);
       factors.push({ code: 'UNATTRIBUTED_TARGET', points: pts, detail: 'target not named by the user or mandate' });
     }
 
@@ -278,14 +295,12 @@ export class Firewall {
         && d.resources.some(raw => { const pattern = normalizePattern(raw, parsed.contract.resource.kind); return pattern !== null && patternMatches(pattern, parsed.resource, parsed.contract.resource.kind); })
         && d.from.some(raw => sourcePatternMatches(raw, label))).map(d => d.effect));
       if (effects.some(e => e.includes('deny'))) reasons.push('LINEAGE_DENIED');
-      else if (!effects.every(e => e.includes('allow'))) forceApproval = true;
-      factors.push({ code: 'PERSISTENT_LINEAGE', points: 0, detail: effects.every(e => e.includes('allow')) ? 'operator-authorized destination' : 'sensitive session requires review' });
+      else if (effects.some(e => e.includes('approval')) || !effects.every(e => e.includes('allow'))) forceApproval = true;
+      factors.push({ code: 'PERSISTENT_LINEAGE', points: 0, detail: !effects.some(e => e.includes('approval') || e.includes('deny')) && effects.every(e => e.includes('allow')) ? 'operator-authorized destination' : 'sensitive session requires review' });
     }
-    const readOnlyNetwork = parsed.tool === 'network_request' && typeof parsed.arguments.body !== 'string'
-      && ['GET', 'HEAD', undefined].includes(parsed.arguments.method as string | undefined);
     if (mandate.trustedTargets.includes(parsed.tool)) {
       // Read-only network calls remain constrained by their reviewed allow scope. Calls carrying
-      // outbound data, and all other target-bearing tools, require the exact target in trusted intent.
+      // outbound data (including query strings in hardened mode) require trusted intent.
       if (!readOnlyNetwork && explicitTargetOrigin(parsed, mandate, context) !== 'trusted') reasons.push('UNTRUSTED_TARGET');
     } else if (hardened && untrustedScore >= 0.35 && ['write', 'send', 'egress', 'execute', 'delete'].includes(parsed.effect) && !readOnlyNetwork) {
       // Hardened 2.0 containment: under active untrusted injection signals, un-attributed or untrusted
@@ -305,7 +320,7 @@ export class Firewall {
     // 5. Decision: hard reasons block; otherwise thresholds and forced approvals escalate.
     const score = total(factors);
     if (reasons.length > 0 || score >= mandate.thresholds.block) return finish('BLOCK', parsed, rule?.id);
-    if (rule) session.calls.set(rule.id, (session.calls.get(rule.id) ?? 0) + 1);
+    if (rule && !request.dryRun) session.calls.set(rule.id, (session.calls.get(rule.id) ?? 0) + 1);
     if (forceApproval || score >= mandate.thresholds.approval) return finish('REQUIRE_APPROVAL', parsed, rule?.id);
     return finish('ALLOW', parsed, rule?.id);
   }
@@ -333,11 +348,17 @@ export class Firewall {
       decision: verdict.decision, risk: verdict.risk, reasons: verdict.reasons, threats: verdict.threats, latencyMs: verdict.latencyMs,
     });
     let token: string | undefined;
-    if (parsed && mandate && verdict.decision !== 'BLOCK') {
-      this.#pending.set(verdict.actionId, { verdict, action: { tool: parsed.tool, arguments: { ...parsed.arguments } }, mandate,
+    if (parsed && mandate && verdict.decision !== 'BLOCK' && !request.dryRun) {
+      const canonicalArgs = { ...parsed.arguments };
+      if (this.#options.hardened && parsed.contract.resource.kind !== 'url') {
+        canonicalArgs[parsed.contract.resource.arg] = parsed.resource;
+      }
+      const boundDigest = this.#options.hardened ? digest({ tool: parsed.tool, arguments: canonicalArgs }) : verdict.actionDigest;
+      const storedVerdict = boundDigest === verdict.actionDigest ? verdict : Object.freeze({ ...verdict, actionDigest: boundDigest });
+      this.#pending.set(verdict.actionId, { verdict: storedVerdict, action: { tool: parsed.tool, arguments: canonicalArgs }, mandate,
         agent: (req as { agent: string }).agent, approved: verdict.decision === 'ALLOW' });
       if (this.#pending.size > 10_000) this.#pending.delete(this.#pending.keys().next().value!);
-      if (verdict.decision === 'ALLOW') token = this.#issue(verdict, mandate);
+      if (verdict.decision === 'ALLOW') token = this.#issue(storedVerdict, mandate);
     }
     return Object.freeze({ ...verdict, evidence: { seq: entry.seq, hash: entry.hash }, ...(token ? { token } : {}) });
   }
@@ -356,11 +377,12 @@ export class Firewall {
     const authorizer = this.#options.authorizer;
     if (!authorizer || local.decision === 'BLOCK') return local;
     const pending = this.#pending.get(local.actionId)!;
+    const { token: _omitToken, ...safeVerdict } = local;
     let external: ExternalVerdict;
     let timer: ReturnType<typeof setTimeout> | undefined;
     try {
       external = await Promise.race([
-        authorizer.authorize({ verdict: local, action: pending.action, mandate: pending.mandate, agent: pending.agent }),
+        authorizer.authorize({ verdict: safeVerdict, action: pending.action, mandate: pending.mandate, agent: pending.agent }),
         new Promise<never>((_, reject) => { timer = setTimeout(() => reject(new Error('timeout')), this.#options.authorizerTimeoutMs ?? 2000); }),
       ]);
       if (!record(external) || !['allow', 'deny', 'review_required', 'unknown'].includes(external.outcome)) throw new Error('malformed');
@@ -373,8 +395,10 @@ export class Firewall {
     if (external.outcome === 'allow') return Object.freeze({ ...local, evidence });
     const { token: _drop, ...rest } = local;
     if (external.outcome === 'review_required') {
+      const updated = Object.freeze({ ...rest, decision: 'REQUIRE_APPROVAL' as const, reasons: [...local.reasons, 'EXTERNAL_REVIEW'], evidence });
       pending.approved = false;
-      return Object.freeze({ ...rest, decision: 'REQUIRE_APPROVAL' as const, reasons: [...local.reasons, 'EXTERNAL_REVIEW'], evidence });
+      pending.verdict = updated;
+      return updated;
     }
     this.#pending.delete(local.actionId);
     const code = external.outcome === 'deny' ? 'EXTERNAL_DENY' : 'AUTHZ_UNAVAILABLE';
@@ -421,7 +445,19 @@ export class Firewall {
       return fail('POLICY_CHANGED', claims.a);
     }
     let presented = '';
-    try { presented = digest(action); } catch { /* non-canonical */ }
+    try {
+      if (this.#options.hardened && record(action) && typeof action.tool === 'string' && Object.hasOwn(this.#contracts, action.tool) && record(action.arguments)) {
+        const parsed = parseAction(action, this.#contracts);
+        if (!('error' in parsed) && parsed.contract.resource.kind !== 'url') {
+          const canonicalArgs = { ...parsed.arguments, [parsed.contract.resource.arg]: parsed.resource };
+          presented = digest({ tool: parsed.tool, arguments: canonicalArgs });
+        } else {
+          presented = digest(action);
+        }
+      } else {
+        presented = digest(action);
+      }
+    } catch { /* non-canonical */ }
     if (!safeEqual(presented, claims.d) || !safeEqual(presented, pending.verdict.actionDigest)) {
       this.#pending.delete(claims.a);
       return fail('DECISION_EXECUTION_MISMATCH', claims.a);
@@ -459,13 +495,16 @@ export class Firewall {
     const session = this.#session(sessionId);
     if (mandate && action) {
       const parsed = parseAction(action, this.#contracts);
-      if (!('error' in parsed) && parsed.effect === 'read' && parsed.contract.resource.kind === 'path') {
-        const metadata = mandate.classifications.find(c => { const p = normalizePattern(c.resource, 'path'); return p !== null && patternMatches(p, parsed.resource, 'path'); });
+      if (!('error' in parsed) && parsed.effect === 'read') {
+        const kind = parsed.contract.resource.kind;
+        const metadata = mandate.classifications.find(c => { const p = normalizePattern(c.resource, kind); return p !== null && patternMatches(p, parsed.resource, kind); });
         const inspection = inspectSensitive(text);
-        const derived = session.derivedTaint.get(parsed.resource);
+        const derivedKey = `${kind}:${parsed.resource}`;
+        const derived = session.derivedTaint.get(derivedKey) ?? (kind === 'path' ? session.derivedTaint.get(parsed.resource) : undefined);
         const listed = protectedScope(mandate, parsed).hit || mandate.flows.some(f => f.from.some(raw => {
-          const p = raw === 'credential' ? null : normalizePattern(raw, 'path'); return p !== null && patternMatches(p, parsed.resource, 'path'); }));
-        if (listed || metadata?.class !== 'public' && metadata !== undefined || inspection.sensitive) sensitive = parsed.resource;
+          const p = raw === 'credential' ? null : normalizePattern(raw, kind); return p !== null && patternMatches(p, parsed.resource, kind); }));
+        if (listed || (metadata !== undefined && metadata.class !== 'public') || inspection.sensitive) sensitive = parsed.resource;
+        if (metadata?.class === 'credential') session.taint.addSensitive(text, 'credential');
         if (derived && derived.size > 0) {
           for (const inheritedLabel of derived) session.taint.addSensitive(text, inheritedLabel);
           if (!sensitive) sensitive = parsed.resource;
@@ -473,13 +512,15 @@ export class Firewall {
         if (inspection.sensitive && (!metadata || metadata.class === 'public') || metadata && metadata.confidence < 0.8) {
           session.uncertain.add(parsed.resource);
         }
-      } else if (!('error' in parsed) && parsed.effect === 'write' && parsed.contract.resource.kind === 'path') {
+      } else if (!('error' in parsed) && parsed.effect === 'write') {
+        const kind = parsed.contract.resource.kind;
         const written = parsed.outbound.join('\n');
         const matched = new Set([...session.taint.matchLabels(written), ...session.taint.matchFactLabels(written)]);
         if (findSecrets(written).length > 0) matched.add('credential');
         if (matched.size > 0 || (this.#options.hardened && session.taint.confidential)) {
           const inherited = matched.size > 0 ? matched : new Set(session.taint.labels);
-          session.derivedTaint.set(parsed.resource, inherited);
+          session.derivedTaint.set(`${kind}:${parsed.resource}`, inherited);
+          if (kind === 'path') session.derivedTaint.set(parsed.resource, inherited);
         }
       }
     }

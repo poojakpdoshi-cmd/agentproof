@@ -192,6 +192,10 @@ export class IdentityShield {
       return { ok: false, code: 'CREDENTIAL_REVOKED' };
     }
     if (this.#used.has(payload.jti)) return { ok: false, code: 'CREDENTIAL_REPLAY' };
+    if (this.#used.size >= 50_000) {
+      this.#prune(now);
+      if (this.#used.size >= 50_000) return { ok: false, code: 'CREDENTIAL_REPLAY' };
+    }
     this.#used.set(payload.jti, payload.exp);
     return { ok: true, identity: Object.freeze({ issuer: request.issuer, subject: payload.sub, audience: request.audience,
       taskId, scopes: Object.freeze([...scopes]), jti: payload.jti, issuedAt: payload.iat, expiresAt: payload.exp }) };

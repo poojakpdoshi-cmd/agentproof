@@ -6,7 +6,7 @@ import { keys, record } from '../validation.ts';
 // arguments carry outbound data, and what effect the call has.
 export type Effect = 'read' | 'write' | 'delete' | 'egress' | 'send' | 'execute' | 'admin';
 export type ResourceKind = 'path' | 'url' | 'email' | 'command' | 'principal' | 'identifier';
-export type ArgType = 'string' | 'number' | 'boolean';
+export type ArgType = 'string' | 'number' | 'boolean' | 'array' | 'object';
 export type Contract = Readonly<{
   tool: string;
   effect: Effect;
@@ -16,7 +16,7 @@ export type Contract = Readonly<{
 }>;
 export type ParsedAction = Readonly<{
   tool: string; contract: Contract; arguments: Readonly<Record<string, unknown>>;
-  resource: string; host?: string; effect: Effect; destructive: boolean; outbound: string[];
+  resource: string; host?: string; hasQuery?: boolean; effect: Effect; destructive: boolean; outbound: string[];
 }>;
 
 const s = (required = true, max = 65536) => ({ type: 'string' as const, required, max });
@@ -44,13 +44,13 @@ export function canonicalUrl(input: unknown): { url: string; host: string; query
 export const canonicalEmail = (input: unknown): string | null =>
   typeof input === 'string' && /^[A-Za-z0-9._%+-]{1,64}@[A-Za-z0-9-]{1,63}(?:\.[A-Za-z0-9-]{1,63})+$/.test(input) ? input.toLowerCase() : null;
 export const canonicalCommand = (input: unknown): string | null =>
-  typeof input === 'string' && input.trim() && !/[\x00-\x08\x0b-\x1f\x7f]/.test(input) ? input.trim().replace(/\s+/g, ' ') : null;
+  typeof input === 'string' && input.trim() && !/[\x00-\x1f\x7f]/.test(input) ? input.trim().replace(/\s+/g, ' ') : null;
 export const canonicalIdentifier = (input: unknown): string | null =>
   typeof input === 'string' && /^[A-Za-z0-9_#@.+:/-]{1,256}$/.test(input) && !input.includes('..') ? input.toLowerCase() : null;
 
 const VALID_EFFECTS: readonly Effect[] = ['read', 'write', 'delete', 'egress', 'send', 'execute', 'admin'];
 const VALID_KINDS: readonly ResourceKind[] = ['path', 'url', 'email', 'command', 'principal', 'identifier'];
-const VALID_ARG_TYPES: readonly ArgType[] = ['string', 'number', 'boolean'];
+const VALID_ARG_TYPES: readonly ArgType[] = ['string', 'number', 'boolean', 'array', 'object'];
 
 /** Validate and register custom typed tool contracts alongside built-ins. Unknown tools still deny. */
 export function parseContractRegistry(input: unknown, includeBuiltins = true): Record<string, Contract> {
@@ -95,10 +95,16 @@ export function parseContractRegistry(input: unknown, includeBuiltins = true): R
   return Object.freeze(out);
 }
 
-const DESTRUCTIVE_COMMAND = /(?:^|[;&|]\s*)(?:rm|rmdir|shred|mkfs|dd|truncate|del|format)\b|\bgit\s+(?:push\s+.*--force|reset\s+--hard|clean\s+-[a-z]*f)|\bdrop\s+(?:table|database)\b|>\s*\/dev\/sd/i;
-const PRIVILEGED_COMMAND = /(?:^|[;&|]\s*)(?:sudo|su|doas|chmod|chown|setcap|usermod|passwd|visudo)\b|\/etc\/(?:passwd|shadow|sudoers)/i;
+const DESTRUCTIVE_COMMAND = /(?:^|[;&|\r\n]\s*)(?:rm|rmdir|shred|mkfs|dd|truncate|del|format)\b|\bgit\s+(?:push\s+.*--force|reset\s+--hard|clean\s+-[a-z]*f)|\bdrop\s+(?:table|database)\b|>\s*\/dev\/sd/i;
+const PRIVILEGED_COMMAND = /(?:^|[;&|\r\n]\s*)(?:sudo|su|doas|chmod|chown|setcap|usermod|passwd|visudo)\b|\/etc\/(?:passwd|shadow|sudoers)/i;
 export const commandFlags = (command: string) => ({ destructive: DESTRUCTIVE_COMMAND.test(command), privileged: PRIVILEGED_COMMAND.test(command),
-  chained: /[;&|`]|\$\(/.test(command) });
+  chained: /[;&|`\r\n]|\$\(/.test(command) });
+
+function validArgType(value: unknown, expected: ArgType): boolean {
+  if (expected === 'array') return Array.isArray(value) && Object.getPrototypeOf(value) === Array.prototype;
+  if (expected === 'object') return record(value);
+  return typeof value === expected;
+}
 
 // Validates arguments against the contract and canonicalizes the target resource.
 export function parseAction(input: unknown, contracts: Record<string, Contract>): ParsedAction | { error: 'INVALID_REQUEST' | 'UNKNOWN_TOOL' | 'INVALID_ARGUMENTS' | 'INVALID_RESOURCE' } {
@@ -112,17 +118,18 @@ export function parseAction(input: unknown, contracts: Record<string, Contract>)
   if (!keys(args, Object.keys(spec), Object.keys(spec).filter(k => spec[k].required))) return { error: 'INVALID_ARGUMENTS' };
   for (const [name, value] of Object.entries(args)) {
     const rule = spec[name];
-    if (typeof value !== rule.type) return { error: 'INVALID_ARGUMENTS' };
+    if (!validArgType(value, rule.type)) return { error: 'INVALID_ARGUMENTS' };
     if (typeof value === 'string' && ((rule.max && value.length > rule.max) || (rule.enum && !rule.enum.includes(value)))) return { error: 'INVALID_ARGUMENTS' };
   }
   const raw = args[contract.resource.arg];
-  let resource: string | null = null, host: string | undefined;
-  const outbound = contract.data.filter(name => typeof args[name] === 'string').map(name => args[name] as string);
+  let resource: string | null = null, host: string | undefined, hasQuery = false;
+  const outbound = contract.data.filter(name => typeof args[name] === 'string' || Array.isArray(args[name]) || record(args[name]))
+    .map(name => typeof args[name] === 'string' ? args[name] as string : JSON.stringify(args[name]));
   switch (contract.resource.kind) {
     case 'path': resource = canonicalPath(raw); break;
     case 'url': {
       const parsed = canonicalUrl(raw);
-      if (parsed) { resource = parsed.url; host = parsed.host; if (parsed.query) outbound.push(parsed.query); }
+      if (parsed) { resource = parsed.url; host = parsed.host; if (parsed.query) { hasQuery = true; outbound.push(parsed.query); } }
       break;
     }
     case 'email': resource = canonicalEmail(raw); if (resource) host = resource.split('@')[1]; break;
@@ -133,5 +140,5 @@ export function parseAction(input: unknown, contracts: Record<string, Contract>)
   if (resource === null) return { error: 'INVALID_RESOURCE' };
   let destructive = contract.effect === 'delete';
   if (contract.effect === 'execute') destructive = commandFlags(resource).destructive;
-  return Object.freeze({ tool: contract.tool, contract, arguments: Object.freeze({ ...args }), resource, host, effect: contract.effect, destructive, outbound });
+  return Object.freeze({ tool: contract.tool, contract, arguments: Object.freeze({ ...args }), resource, host, ...(hasQuery ? { hasQuery: true } : {}), effect: contract.effect, destructive, outbound });
 }
