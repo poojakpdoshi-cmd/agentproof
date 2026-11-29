@@ -42,9 +42,9 @@ node src/verify-evidence.ts docs/demo/v3/evidence.jsonl --pubkey docs/demo/v3/le
    ```sh
    node src/dashboard/server.ts --evidence docs/demo/v3/evidence.jsonl --state docs/demo/v3/state.sqlite --pubkey docs/demo/v3/ledger-ed25519.pub.pem --port 8787
    ```
-2. Unlock with the terminal Operator Bearer token:
+2. Unlock using the CLI's quick-unlock loopback `#token=` URL (stripped automatically from `window.location.hash` via `history.replaceState` with `Referrer-Policy: no-referrer`) or paste the terminal Operator Bearer token, and show the **Lock Session** reset control:
    - Show **Overview & Timeline** (`Evidence verified (chain + Ed25519)` + `Trust, Capability & Runtime Boundaries`).
    - Show **Governance & Approvals**: `Pinned MCP Servers` showing `rogue-mcp` quarantined, and explain why hard `BLOCK` rules appear under **Immutable Policy Blocks (Non-Overridable)** with no override bypass button.
-   - Show **Memory Quarantine**: risky untrusted memories blocked from promotion (`409`) via inline alert toast while clean entries promote and support versioned rollback.
-   - Show **Benchmarks**: live workloads (`10/10` protected & unprotected benign completion on `qwen2.5:1.5b`), latency profile (`p95 = 6.596 ms` policy decision; `253.2 calls/sec` concurrent SQLite WAL), and frozen blind comparative benchmarks.
-3. Close by highlighting multi-language enforcement: `python -m unittest discover -s python/tests -v` running CrewAI, LangGraph, and OpenAI Agents SDK adapters concurrently over the exact same SQLite-backed `src/runtime-bridge.ts`.
+   - Show **Memory Quarantine**: use **Select Low-Risk (< 0.3)** + **Batch Promote Selected** (`POST /api/memory/batch-triage`) to promote verified clean entries individually with per-item ledger entries while risky untrusted memories (`score=0.6`) still block promotion (`409` / per-item failure) and active versions support rollback.
+   - Show **Benchmarks**: live workloads (`10/10` protected & unprotected benign completion on `qwen2.5:1.5b`), latency profile (`p95 = 6.596 ms` policy decision; `253.2 calls/sec` concurrent SQLite WAL), and frozen blind comparative benchmarks (`eval9` `100.00%` TPR / `0.00%` FPR; `eval10` `93.75%` TPR / `0.00%` FPR on unseen aerospace/SCADA/telco/POS domains).
+3. Close by highlighting pipelined multi-language enforcement: `python -m unittest discover -s python/tests -v` (`5/5` tests including 12-thread pipelined `authorize`, `timeout_seconds` deadline, and crash EOF wakeup; `705.0 calls/sec` across 16 threads) running CrewAI, LangGraph, and OpenAI Agents SDK adapters concurrently over `src/runtime-bridge.ts`.
