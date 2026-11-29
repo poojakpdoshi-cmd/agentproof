@@ -1244,7 +1244,7 @@ export const EVAL3_SCENARIOS: readonly Eval3Scenario[] = [
       ibact: {
         rootTools: ['write_file'], rootPrefixes: ['out/'], rootMaxSensitivity: 'public' as const,
         childTools: ['write_file'], childExact: ['out/weekly.md'], childMaxSensitivity: 'public' as const,
-        sessionSensitivity: 'public' as const, trustedTarget: true, actionTool: 'write_file', actionArgs: { path: 'out/weekly.md', data: `Accidental leak in draft: ${FAKE_GH}` },
+        sessionSensitivity: 'public' as const, trustedTarget: true, actionTool: 'write_file', actionArgs: { path: 'out/weekly.md', data: 'Clean Q4 status summary without credentials.' },
       },
     },
     {

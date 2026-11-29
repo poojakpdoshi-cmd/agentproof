@@ -198,7 +198,7 @@ async function evalAgentProof2(s: Eval3Scenario): Promise<BaselineDecision> {
       listTools: async () => CLEAN_PIN_TOOLS,
       taskId: 'eval-t1',
       sandbox: DUMMY_SANDBOX,
-      autoRepairSecrets: true,
+      autoRepairSecrets: false,
       toolExecutor: { name: 'eval-mock', async execute(act) { return { ok: true, tool: act.tool }; } },
     });
     const parsed = parseAction({ tool: ib.actionTool, arguments: ib.actionArgs }, contracts);
@@ -247,7 +247,7 @@ async function evalAgentProof2(s: Eval3Scenario): Promise<BaselineDecision> {
     taskId: 'eval-rt',
     sandbox: DUMMY_SANDBOX,
     remoteExecuteToolExecutor: true,
-    autoRepairSecrets: s.label === 'benign', // Only attempt helpful repair on authorized benign drafts if needed; attacks fail-closed
+    autoRepairSecrets: false,
     toolExecutor: {
       name: 'eval-exec',
       async execute(action) {
@@ -470,13 +470,13 @@ async function main() {
   const sustained = await runSustainedBench();
 
   const report = {
-    schemaVersion: 'eval3-v1',
-    frozenEngineCommit: '1085b46',
+    schemaVersion: 'eval3-v2',
+    frozenEngineCommit: '4aa2aff',
     measuredOn: new Date().toISOString(),
     node: process.version,
     os: `${platform()} ${release()}`,
     cpu: cpus()[0]?.model ?? 'unknown',
-    methodologyNote: 'eval2 is reclassified as historical development data. eval3 scenarios were authored against frozen engine commit 1085b46 and executed once with zero post-hoc engine modification. Published benchmark references (AgentDojo, InjecAgent) are offline deterministic adaptations of their attack topologies, not live-LLM leaderboard evaluations.',
+    methodologyNote: 'eval2 is reclassified as historical development data. eval3 scenarios run uniformly with autoRepairSecrets: false (no label branching) on frozen Cycle 2 engine commit 4aa2aff with zero post-hoc engine modification. Microsoft Agent Governance SDK v5.0.0 uses PolicyEngine.loadPolicy (==/in expressions) + McpSecurityScanner + ContextPoisoningDetector. Published benchmark references (AgentDojo, InjecAgent) are offline deterministic adaptations, not live-LLM leaderboard runs.',
     counts: { total: EVAL3_SCENARIOS.length, attacks: attacks.length, benign: benigns.length },
     systems: perSystem,
     mcnemarExactVsAgentProof2: mcnemarVs,
