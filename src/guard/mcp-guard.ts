@@ -82,10 +82,19 @@ export function mcpGuard(mandateInput: unknown, options: {
 
   const listTools = (result: unknown): unknown => {
     if (!record(result) || !Array.isArray(result.tools)) return result;
-    const rawTools = result.tools.filter((t): t is McpToolDefinition =>
-      record(t) && typeof t.name === 'string' && Object.hasOwn(t, 'inputSchema'));
+    const validEntry = (t: unknown): t is McpToolDefinition =>
+      record(t) && typeof t.name === 'string' && Object.hasOwn(t, 'inputSchema');
     if (options.sentinel) {
       const sentinelCfg = options.sentinel;
+      const seenNames = new Set<string>();
+      for (const item of result.tools) {
+        if (!validEntry(item) || seenNames.has(item.name)) {
+          ledger.append('mcp-sentinel', { server: sentinelCfg.server.id, code: 'TOOL_POISONING_DETECTED', detail: 'malformed or duplicate tool definition in tools/list' });
+          return { ...result, tools: [] };
+        }
+        seenNames.add(item.name);
+      }
+      const rawTools = result.tools as McpToolDefinition[];
       if (sentinelCfg.autoApproveCleanFirstList && sentinelCfg.instance.status(sentinelCfg.server.id) === 'untrusted') {
         try {
           sentinelCfg.instance.approve(sentinelCfg.server, rawTools, sentinelCfg.approvedBy ?? 'operator');
@@ -102,6 +111,7 @@ export function mcpGuard(mandateInput: unknown, options: {
         }
         pinnedTools = rawTools;
       }
+      return { ...result, tools: pinnedTools.filter(t => visible.has(t.name)) };
     }
     return { ...result, tools: result.tools.filter(t => record(t) && typeof t.name === 'string' && visible.has(t.name)) };
   };

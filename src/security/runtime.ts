@@ -84,7 +84,7 @@ export class AgentProofRuntime {
     this.#autoRepairSecrets = options.autoRepairSecrets === true;
     this.#persistToolOutputs = options.persistToolOutputs === true;
     const contracts = this.#contracts;
-    const sandboxExecutor = new DockerSandboxExecutor(options.sandbox);
+    const sandboxExecutor = new DockerSandboxExecutor(options.sandbox, contracts);
     const toolExecutor = options.toolExecutor;
     const remoteExec = options.remoteExecuteToolExecutor === true;
     this.#firewall = new Firewall({

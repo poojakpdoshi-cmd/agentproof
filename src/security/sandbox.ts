@@ -1,5 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { spawn } from 'node:child_process';
+import { BUILTIN_CONTRACTS } from '../guard/contracts.ts';
+import type { Contract } from '../guard/contracts.ts';
 import type { Executor, ToolAction } from '../guard/firewall.ts';
 
 export type SandboxLimits = Readonly<{
@@ -143,16 +145,21 @@ export class DockerSandbox {
   }
 }
 
-/** Firewall executor that routes execute_command exclusively through DockerSandbox. */
+/** Firewall executor that routes execute-effect tools exclusively through DockerSandbox. */
 export class DockerSandboxExecutor implements Executor {
   readonly name = 'docker-sandbox';
   #sandbox: DockerSandbox;
-  constructor(sandbox: DockerSandbox) { this.#sandbox = sandbox; }
+  #contracts: Record<string, Contract>;
+  constructor(sandbox: DockerSandbox, contracts: Record<string, Contract> = BUILTIN_CONTRACTS) {
+    this.#sandbox = sandbox;
+    this.#contracts = contracts;
+  }
   async execute(action: ToolAction): Promise<unknown> {
-    if (action.tool !== 'execute_command' || typeof action.arguments.command !== 'string') {
-      throw new SandboxError('INVALID_SANDBOX_REQUEST', 'Only execute_command is supported');
+    const contract = Object.hasOwn(this.#contracts, action.tool) ? this.#contracts[action.tool] : undefined;
+    if (!contract || contract.effect !== 'execute' || typeof action.arguments[contract.resource.arg] !== 'string') {
+      throw new SandboxError('INVALID_SANDBOX_REQUEST', 'Unsupported or malformed execute tool');
     }
-    const result = await this.#sandbox.run({ argv: ['/bin/sh', '-lc', action.arguments.command] });
+    const result = await this.#sandbox.run({ argv: ['/bin/sh', '-lc', action.arguments[contract.resource.arg] as string] });
     return { content: [{ type: 'text', text: result.stdout }], stderr: result.stderr, exitCode: result.exitCode };
   }
 }

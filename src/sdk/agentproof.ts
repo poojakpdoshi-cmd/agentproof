@@ -24,6 +24,7 @@ export type ProtectedMcpClientOptions = {
   command: string;
   args?: string[];
   approvedBy?: string;
+  remoteExecuteToolExecutor?: boolean;
 };
 
 /**
@@ -287,6 +288,7 @@ export class AgentProofSDK {
         taskId: options.taskId,
         memoryPolicyId: options.memoryPolicyId,
         autoRepairSecrets: options.autoRepairSecrets,
+        remoteExecuteToolExecutor: options.remoteExecuteToolExecutor,
         toolExecutor: {
           name: `mcp:${options.server.id}`,
           async execute(action) {

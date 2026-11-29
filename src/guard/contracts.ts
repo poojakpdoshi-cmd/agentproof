@@ -1,3 +1,4 @@
+import { types } from 'node:util';
 import { canonicalPath } from '../paths.ts';
 import { keys, record } from '../validation.ts';
 
@@ -100,9 +101,34 @@ const PRIVILEGED_COMMAND = /(?:^|[;&|\r\n]\s*)(?:sudo|su|doas|chmod|chown|setcap
 export const commandFlags = (command: string) => ({ destructive: DESTRUCTIVE_COMMAND.test(command), privileged: PRIVILEGED_COMMAND.test(command),
   chained: /[;&|`\r\n]|\$\(/.test(command) });
 
+function isPlainJsonValue(value: unknown, depth = 0): boolean {
+  if (depth > 16 || types.isProxy(value)) return false;
+  if (value === null) return true;
+  const t = typeof value;
+  if (t === 'string' || t === 'boolean') return true;
+  if (t === 'number') return Number.isFinite(value);
+  if (Array.isArray(value)) {
+    if (Object.getPrototypeOf(value) !== Array.prototype || Object.keys(value).length !== value.length) return false;
+    for (let i = 0; i < value.length; i++) {
+      if (!Object.hasOwn(value, i) || !isPlainJsonValue(value[i], depth + 1)) return false;
+    }
+    return true;
+  }
+  if (t === 'object') {
+    if (!record(value)) return false;
+    for (const [k, v] of Object.entries(value)) {
+      if (k === '__proto__' || k === 'constructor' || k === 'prototype') return false;
+      const desc = Object.getOwnPropertyDescriptor(value, k);
+      if (!desc || !Object.hasOwn(desc, 'value') || !isPlainJsonValue(v, depth + 1)) return false;
+    }
+    return true;
+  }
+  return false;
+}
+
 function validArgType(value: unknown, expected: ArgType): boolean {
-  if (expected === 'array') return Array.isArray(value) && Object.getPrototypeOf(value) === Array.prototype;
-  if (expected === 'object') return record(value);
+  if (expected === 'array') return Array.isArray(value) && isPlainJsonValue(value);
+  if (expected === 'object') return value !== null && !Array.isArray(value) && typeof value === 'object' && isPlainJsonValue(value);
   return typeof value === expected;
 }
 
@@ -116,15 +142,23 @@ export function parseAction(input: unknown, contracts: Record<string, Contract>)
   const args = input.arguments;
   const spec = contract.args;
   if (!keys(args, Object.keys(spec), Object.keys(spec).filter(k => spec[k].required))) return { error: 'INVALID_ARGUMENTS' };
+  const serializedArgs: Record<string, string> = {};
   for (const [name, value] of Object.entries(args)) {
     const rule = spec[name];
     if (!validArgType(value, rule.type)) return { error: 'INVALID_ARGUMENTS' };
-    if (typeof value === 'string' && ((rule.max && value.length > rule.max) || (rule.enum && !rule.enum.includes(value)))) return { error: 'INVALID_ARGUMENTS' };
+    if (typeof value === 'string') {
+      if ((rule.max && value.length > rule.max) || (rule.enum && !rule.enum.includes(value))) return { error: 'INVALID_ARGUMENTS' };
+    } else if (rule.type === 'array' || rule.type === 'object') {
+      const json = JSON.stringify(value);
+      const max = rule.max ?? (1 << 20);
+      if (json.length > max) return { error: 'INVALID_ARGUMENTS' };
+      serializedArgs[name] = json;
+    }
   }
   const raw = args[contract.resource.arg];
   let resource: string | null = null, host: string | undefined, hasQuery = false;
-  const outbound = contract.data.filter(name => typeof args[name] === 'string' || Array.isArray(args[name]) || record(args[name]))
-    .map(name => typeof args[name] === 'string' ? args[name] as string : JSON.stringify(args[name]));
+  const outbound = contract.data.filter(name => typeof args[name] === 'string' || Object.hasOwn(serializedArgs, name))
+    .map(name => typeof args[name] === 'string' ? args[name] as string : serializedArgs[name]);
   switch (contract.resource.kind) {
     case 'path': resource = canonicalPath(raw); break;
     case 'url': {

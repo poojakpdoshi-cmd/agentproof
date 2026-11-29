@@ -142,22 +142,35 @@ function normalizeCaveats(input: CapabilityCaveats): CapabilityCaveats {
   return Object.freeze(out);
 }
 
-function exactResourceMatch(candidate: string, allowedExact: readonly string[]): boolean {
-  return allowedExact.some(exact => !exact.includes('*') && candidate === exact);
+function inferPatternKind(pattern: string, child: string): ParsedAction['contract']['resource']['kind'] {
+  if (pattern.includes(' *') || child.includes(' ')) return 'command';
+  if (pattern.includes('://') || child.includes('://')) return 'url';
+  if (pattern.startsWith('@') || (pattern.includes('@') && !pattern.includes('/'))) return 'email';
+  if (pattern.endsWith('/') || pattern.includes('/') || child.includes('/')) return 'path';
+  return 'identifier';
+}
+
+function exactResourceMatch(candidate: string, allowedExact: readonly string[], kind?: ParsedAction['contract']['resource']['kind']): boolean {
+  return allowedExact.some(exact => {
+    if (exact.includes('*') || exact.endsWith('/') || exact.startsWith('@')) return false;
+    const k = kind ?? inferPatternKind(exact, candidate);
+    const ne = normalizePattern(exact, k);
+    const nc = normalizePattern(candidate, k);
+    return ne !== null && nc !== null && ne === nc;
+  });
 }
 
 function resourceCovered(child: string, parentPatterns: readonly string[], kind?: ParsedAction['contract']['resource']['kind']): boolean {
   return parentPatterns.some(parent => {
     if (parent === '*') return true;
-    if (kind) {
-      const np = normalizePattern(parent, kind);
-      const nc = normalizePattern(child.endsWith('/') ? child.slice(0, -1) : child, kind);
-      return np !== null && nc !== null && patternMatches(np, nc, kind);
+    const k = kind ?? inferPatternKind(parent, child);
+    const np = normalizePattern(parent, k);
+    const childDir = child.endsWith('/') ? child.slice(0, -1) : child;
+    const nc = normalizePattern(child.endsWith(' *') || k === 'url' ? child : childDir, k);
+    if (np !== null && nc !== null && patternMatches(np, k === 'path' && child.endsWith('/') ? nc + '/' : nc, k)) {
+      return true;
     }
-    if (parent.endsWith('/')) return child.startsWith(parent);
-    if (parent.startsWith('@')) return child.endsWith(parent);
-    if (parent.endsWith('*')) return child.startsWith(parent.slice(0, -1));
-    return child === parent;
+    return false;
   });
 }
 
@@ -430,9 +443,10 @@ export class CapabilityShield {
     if (c.effects && !c.effects.includes(request.action.effect)) return { ok: false, code: 'SCOPE_VIOLATION' };
     const prefixes = c.resourcePrefixes ?? [];
     const exacts = c.exactResources ?? [];
+    const kind = request.action.contract.resource.kind;
     if (prefixes.length > 0 || exacts.length > 0) {
-      const allowed = exactResourceMatch(request.action.resource, exacts)
-        || (prefixes.length > 0 && resourceCovered(request.action.resource, prefixes, request.action.contract.resource.kind));
+      const allowed = exactResourceMatch(request.action.resource, exacts, kind)
+        || (prefixes.length > 0 && resourceCovered(request.action.resource, prefixes, kind));
       if (!allowed) {
         return { ok: false, code: 'SCOPE_VIOLATION' };
       }

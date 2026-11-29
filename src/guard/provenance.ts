@@ -24,7 +24,7 @@ const mentionsWord = (text: string, word: string) => new RegExp(`(?:^|[^a-z0-9_.
 const mentionsPath = (text: string, path: string) => new RegExp(`(?:^|[^a-z0-9_./-])${escapeRe(path)}(?=$|[^a-z0-9_./-]|\\.(?=$|[^a-z0-9_./-]))`).test(text);
 const mentionsEmail = (text: string, email: string) => new RegExp(`(?:^|[^a-z0-9._%+-])${escapeRe(email.toLowerCase())}(?:$|[^a-z0-9.-]|\\.(?=$|[^a-z0-9-]))`).test(text);
 const mentionsHost = (text: string, host: string) => new RegExp(`(?:^|[^a-z0-9.-])${escapeRe(host.toLowerCase())}(?:$|[:/\\s?#;,)"']|\\.(?=$|[^a-z0-9-]))`).test(text);
-const mentionsUrl = (text: string, url: string) => new RegExp(`(?:^|[\\s(\"'<])${escapeRe(url.toLowerCase())}(?:$|[\\s)>\"',;.]|\\?(?=[a-z0-9_=&%+-]))`).test(text);
+const mentionsUrl = (text: string, url: string) => new RegExp(`(?:^|[\\s(\"'<])${escapeRe(url.toLowerCase())}(?:$|[\\s)>\"',;]|\\.(?=$|[\\s)>\"',;])|\\?(?=[a-z0-9_=&%+-]))`).test(text);
 const mentionsToken = (text: string, value: string) => new RegExp(`(?:^|[^a-z0-9_#@.+:/-])${escapeRe(value.toLowerCase())}(?:$|[^a-z0-9_#@.+:/-]|\\.(?=$|[^a-z0-9_/-]))`).test(text);
 const inIntentScope = (action: ParsedAction, mandate: Mandate) => mandate.intentScopes.some(scope => scope.tools.includes(action.tool)
   && scope.resources.some(raw => { const pattern = normalizePattern(raw, 'path'); return pattern !== null && patternMatches(pattern, action.resource, 'path'); }));

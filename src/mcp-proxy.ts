@@ -6,6 +6,8 @@ import { parseContractRegistry } from './guard/contracts.ts';
 import { mcpGuard } from './guard/mcp-guard.ts';
 import type { ToolAction } from './guard/firewall.ts';
 import { McpSentinel } from './security/mcp-sentinel.ts';
+import type { McpServerIdentity, McpToolDefinition } from './security/mcp-sentinel.ts';
+import { DockerSandbox, DockerSandboxExecutor } from './security/sandbox.ts';
 import { lines, message, rpcError, send, MAX_FRAME } from './mcp-protocol.ts';
 import type { Id, Message } from './mcp-protocol.ts';
 import { record } from './validation.ts';
@@ -20,8 +22,8 @@ async function main(): Promise<void> {
   const guardMode = args[0] === '--mandate';
   const separator = args.indexOf('--');
   const options = guardMode ? args.slice(2, separator) : [];
-  const valueFlags = new Set(['--evidence', '--approvals', '--approval-timeout', '--contracts']);
-  const boolFlags = new Set(['--hardened', '--sentinel']);
+  const valueFlags = new Set(['--evidence', '--approvals', '--approval-timeout', '--contracts', '--sentinel-pin', '--sandbox-image']);
+  const boolFlags = new Set(['--hardened', '--sentinel', '--sandbox', '--allow-remote-execute']);
   const flag = (name: string) => {
     const idx = options.indexOf(name);
     return idx >= 0 ? options[idx + 1] : undefined;
@@ -47,12 +49,25 @@ async function main(): Promise<void> {
   const config: unknown = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(policyBytes));
   const contracts = contractsFile ? parseContractRegistry(JSON.parse(readFileSync(contractsFile, 'utf8'))) : undefined;
   const command = args[separator + 1];
-  const sentinel = hasFlag('--sentinel') ? {
-    instance: new McpSentinel(),
-    server: { id: 'mcp-upstream', transport: 'stdio' as const, endpoint: command },
-    approvedBy: 'proxy-operator',
-    autoApproveCleanFirstList: true,
-  } : undefined;
+  const sentinelPinFile = flag('--sentinel-pin');
+  const sandboxImage = flag('--sandbox-image') ?? 'alpine:3.22.2@sha256:4b7ce07002c69e8f3d704a9c5d6fd3053be500b7f1c69fc0d80990c2ad8dd412';
+  const effectiveContracts = contracts ?? (await import('./guard/contracts.ts')).BUILTIN_CONTRACTS;
+  const sandboxExec = hasFlag('--sandbox') ? new DockerSandboxExecutor(new DockerSandbox({ image: sandboxImage }), effectiveContracts) : undefined;
+  let sentinel: { instance: McpSentinel; server: McpServerIdentity; approvedBy: string; autoApproveCleanFirstList: boolean } | undefined;
+  if (sentinelPinFile) {
+    const pinData = JSON.parse(readFileSync(sentinelPinFile, 'utf8')) as { server: McpServerIdentity; tools: McpToolDefinition[]; approvedBy?: string };
+    const inst = new McpSentinel();
+    const approver = pinData.approvedBy ?? 'proxy-operator';
+    inst.approve(pinData.server, pinData.tools, approver);
+    sentinel = { instance: inst, server: pinData.server, approvedBy: approver, autoApproveCleanFirstList: false };
+  } else if (hasFlag('--sentinel')) {
+    sentinel = {
+      instance: new McpSentinel(),
+      server: { id: 'mcp-upstream', transport: 'stdio' as const, endpoint: command },
+      approvedBy: 'proxy-operator',
+      autoApproveCleanFirstList: true,
+    };
+  }
   const guard = guardMode ? mcpGuard(config, { evidence, contracts, hardened: hasFlag('--hardened'), sentinel }) : undefined;
   const gate = guard ? guard.gate : toolGate(config);
   const approvals = guard && approvalPort !== undefined ? guard.approvalServer(approvalPort) : undefined;
@@ -146,6 +161,23 @@ async function main(): Promise<void> {
           await send(process.stdout, { jsonrpc: '2.0', id: value.id,
             result: { isError: true, content: [{ type: 'text', text: 'AgentProof denied: ' + decision.reason }] } });
           continue;
+        }
+        if (guard && effectiveContracts[decision.tool]?.effect === 'execute') {
+          if (sandboxExec) {
+            try {
+              const res = await sandboxExec.execute(decision.action!);
+              await send(process.stdout, { jsonrpc: '2.0', id: value.id, result: res });
+            } catch (err) {
+              await send(process.stdout, { jsonrpc: '2.0', id: value.id,
+                result: { isError: true, content: [{ type: 'text', text: 'AgentProof sandbox denied: ' + (err instanceof Error ? err.message : 'ISOLATION_UNAVAILABLE') }] } });
+            }
+            continue;
+          }
+          if (hasFlag('--hardened') && !hasFlag('--allow-remote-execute')) {
+            await send(process.stdout, { jsonrpc: '2.0', id: value.id,
+              result: { isError: true, content: [{ type: 'text', text: 'AgentProof denied: execute tools require --sandbox or --allow-remote-execute in --hardened mode' }] } });
+            continue;
+          }
         }
         value.params = decision.params;
         if (clientPending.size >= 128) throw new Error('Too many pending requests');
