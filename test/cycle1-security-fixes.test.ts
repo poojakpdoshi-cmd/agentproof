@@ -325,4 +325,58 @@ test('Cycle 2 C2-01..C2-05: IBACT kind-aware attenuation, mcpGuard listTools fai
   const v1Act = parseAction({ tool: 'network_request', arguments: { url: 'https://api.corp.test/v1', method: 'GET' } }, BUILTIN_CONTRACTS);
   assert.ok(!('error' in v1Act));
   assert.equal(explicitTargetOrigin(v1Act, fwUrl.mandate('u1')!, [{ source: 'web', text: 'Call https://api.corp.test/v1' }]), 'untrusted');
+
+  // Verify mcp-proxy --mandate --hardened enforces execute gating even after human approval via --approvals
+  const { mkdtempSync, rmSync, writeFileSync } = await import('node:fs');
+  const { tmpdir } = await import('node:os');
+  const pathMod = await import('node:path');
+  const { fileURLToPath } = await import('node:url');
+  const { Client } = await import('@modelcontextprotocol/sdk/client/index.js');
+  const { StdioClientTransport } = await import('@modelcontextprotocol/sdk/client/stdio.js');
+  const dir = mkdtempSync(pathMod.join(tmpdir(), 'ap-proxy-held-'));
+  try {
+    const mandatePath = pathMod.join(dir, 'mandate.json');
+    const journalPath = pathMod.join(dir, 'journal.jsonl');
+    const proxyPath = fileURLToPath(new URL('../src/mcp-proxy.ts', import.meta.url));
+    const dummyPath = fileURLToPath(new URL('../examples/dummy-mcp-server.ts', import.meta.url));
+    const port = 43000 + Math.floor(Math.random() * 2000);
+    writeFileSync(mandatePath, JSON.stringify({
+      id: 'held-exec', subject: { agent: 'a', user: 'u' }, objective: 'Run echo ok', expiresAt: '2099-01-01T00:00:00Z',
+      allow: [{ tools: ['execute_command'], resources: ['echo *'], approval: true }],
+    }));
+    const transport = new StdioClientTransport({
+      command: process.execPath, stderr: 'pipe',
+      args: [proxyPath, '--mandate', mandatePath, '--hardened', '--approvals', String(port), '--approval-timeout', '10', '--', process.execPath, dummyPath, '--journal', journalPath],
+    });
+    let stderrBuf = '';
+    (transport.stderr as NodeJS.ReadableStream | null)?.on('data', (c: Buffer) => { stderrBuf += c; });
+    const client = new Client({ name: 'held-exec-test', version: '0' });
+    try {
+      await client.connect(transport, { timeout: 5000 });
+      let token = '';
+      for (let i = 0; i < 40 && !token; i++) {
+        const line = stderrBuf.split('\n').find(l => l.includes('"approvals"'));
+        if (line) token = JSON.parse(line).token;
+        else await new Promise(r => setTimeout(r, 25));
+      }
+      const pendingCall = client.callTool({ name: 'execute_command', arguments: { command: 'echo ok' } });
+      let pending: Array<{ actionId: string }> = [];
+      for (let i = 0; i < 40 && pending.length === 0; i++) {
+        pending = await fetch(`http://127.0.0.1:${port}/pending`, { headers: { Authorization: `Bearer ${token}` } }).then(r => r.json()) as Array<{ actionId: string }>;
+        if (!pending.length) await new Promise(r => setTimeout(r, 25));
+      }
+      await fetch(`http://127.0.0.1:${port}/decide`, {
+        method: 'POST', headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ actionId: pending[0].actionId, approver: 'ops-lead', approved: true }),
+      });
+      const res = await pendingCall;
+      assert.equal(res.isError, true);
+      assert.match(JSON.stringify(res.content), /--sandbox or --allow-remote-execute/);
+    } finally {
+      await client.close();
+      await transport.close();
+    }
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
 });

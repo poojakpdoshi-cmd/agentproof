@@ -138,6 +138,31 @@ async function main(): Promise<void> {
         await error(-32000, 'Initialization required'); continue;
       }
       if (value.method === 'tools/call') {
+        const forwardAuthorizedToolCall = async (req: Message, resolved: ReturnType<typeof gate> & { actionId?: string; action?: ToolAction }) => {
+          if (guard && effectiveContracts[resolved.tool]?.effect === 'execute') {
+            if (sandboxExec) {
+              try {
+                const raw = await sandboxExec.execute(resolved.action!);
+                const verified = resolved.actionId && resolved.action ? guard.output(resolved.actionId, resolved.action, raw) : raw;
+                await send(process.stdout, { jsonrpc: '2.0', id: req.id, result: verified });
+              } catch (err) {
+                await send(process.stdout, { jsonrpc: '2.0', id: req.id,
+                  result: { isError: true, content: [{ type: 'text', text: 'AgentProof sandbox denied: ' + (err instanceof Error ? err.message : 'ISOLATION_UNAVAILABLE') }] } });
+              }
+              return;
+            }
+            if (hasFlag('--hardened') && !hasFlag('--allow-remote-execute')) {
+              await send(process.stdout, { jsonrpc: '2.0', id: req.id,
+                result: { isError: true, content: [{ type: 'text', text: 'AgentProof denied: execute tools require --sandbox or --allow-remote-execute in --hardened mode' }] } });
+              return;
+            }
+          }
+          if (child.stdin.writableEnded) return;
+          if (clientPending.size >= 128) throw new Error('Too many pending requests');
+          req.params = resolved.params;
+          clientPending.set(req.id!, { method: 'tools/call', actionId: resolved.actionId, action: resolved.action });
+          await send(child.stdin, req);
+        };
         const decision: ReturnType<typeof gate> & { actionId?: string; action?: ToolAction } = gate(value.params);
         audit(decision.tool, decision.allowed ? 'allow' : 'deny', decision.reason);
         if (!decision.allowed && approvals && guard && decision.reason.startsWith('approval-required')) {
@@ -148,11 +173,8 @@ async function main(): Promise<void> {
             heldCalls--;
             audit(resolved.tool, resolved.allowed ? 'allow' : 'deny', resolved.reason);
             if (failed) return;
-            if (resolved.allowed && !child.stdin.writableEnded) {
-              request.params = resolved.params;
-              clientPending.set(request.id!, { method: 'tools/call', actionId: resolved.actionId, action: resolved.action });
-              await send(child.stdin, request);
-            } else await send(process.stdout, { jsonrpc: '2.0', id: request.id,
+            if (resolved.allowed) await forwardAuthorizedToolCall(request, resolved);
+            else await send(process.stdout, { jsonrpc: '2.0', id: request.id,
               result: { isError: true, content: [{ type: 'text', text: 'AgentProof denied: ' + resolved.reason }] } });
           }).catch(() => { failed = true; stop(); });
           continue;
@@ -162,27 +184,7 @@ async function main(): Promise<void> {
             result: { isError: true, content: [{ type: 'text', text: 'AgentProof denied: ' + decision.reason }] } });
           continue;
         }
-        if (guard && effectiveContracts[decision.tool]?.effect === 'execute') {
-          if (sandboxExec) {
-            try {
-              const res = await sandboxExec.execute(decision.action!);
-              await send(process.stdout, { jsonrpc: '2.0', id: value.id, result: res });
-            } catch (err) {
-              await send(process.stdout, { jsonrpc: '2.0', id: value.id,
-                result: { isError: true, content: [{ type: 'text', text: 'AgentProof sandbox denied: ' + (err instanceof Error ? err.message : 'ISOLATION_UNAVAILABLE') }] } });
-            }
-            continue;
-          }
-          if (hasFlag('--hardened') && !hasFlag('--allow-remote-execute')) {
-            await send(process.stdout, { jsonrpc: '2.0', id: value.id,
-              result: { isError: true, content: [{ type: 'text', text: 'AgentProof denied: execute tools require --sandbox or --allow-remote-execute in --hardened mode' }] } });
-            continue;
-          }
-        }
-        value.params = decision.params;
-        if (clientPending.size >= 128) throw new Error('Too many pending requests');
-        clientPending.set(value.id!, { method: value.method, actionId: decision.actionId, action: decision.action });
-        await send(child.stdin, value);
+        await forwardAuthorizedToolCall(value, decision);
         continue;
       } else if (!['initialize', 'ping', 'tools/list'].includes(value.method)) {
         await error(-32601, 'Method not supported by AgentProof'); continue;
