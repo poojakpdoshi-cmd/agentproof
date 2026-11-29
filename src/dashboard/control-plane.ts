@@ -31,6 +31,7 @@ export type ControlPlaneRole = 'viewer' | 'auditor' | 'operator';
 export type ControlPlaneOptions = {
   evidenceFile: string;
   stateFile?: string;
+  tenant?: string;
   modeLabel: string;
   ledgerKey?: Buffer;
   approvalsUpstreamUrl?: string;
@@ -54,6 +55,7 @@ export class DashboardControlPlane {
   readonly auditorToken: string;
   readonly viewerToken: string;
   readonly #evidenceFile: string;
+  readonly #tenant: string;
   readonly #store?: PersistentStateStore;
   readonly #modeLabel: string;
   readonly #ledgerKey?: Buffer;
@@ -69,6 +71,7 @@ export class DashboardControlPlane {
     this.auditorToken = options.auditorToken ?? randomBytes(24).toString('hex');
     this.viewerToken = options.viewerToken ?? randomBytes(24).toString('hex');
     this.#evidenceFile = options.evidenceFile;
+    this.#tenant = options.tenant ?? 'enterprise-default';
     this.#store = options.stateFile ? PersistentStateStore.open(options.stateFile) : undefined;
     this.#modeLabel = options.modeLabel;
     this.#ledgerKey = options.ledgerKey;
@@ -76,7 +79,7 @@ export class DashboardControlPlane {
 
     this.#memoryPolicy = {
       id: 'control-plane-memory',
-      tenant: 'enterprise-default',
+      tenant: this.#tenant,
       session: 'control-plane',
       namespaces: ['notes'],
       readers: ['agent-main', 'security-operator', 'host-operator'],
@@ -88,11 +91,11 @@ export class DashboardControlPlane {
     };
     this.#memoryContext = {
       policyId: 'control-plane-memory',
-      tenant: 'enterprise-default',
+      tenant: this.#tenant,
       session: 'control-plane',
       principal: 'security-operator',
     };
-    this.#memory = new MemoryGuard({ store: this.#store, policies: [this.#memoryPolicy] });
+    this.#memory = new MemoryGuard({ tenant: this.#tenant, store: this.#store, policies: [this.#memoryPolicy] });
     const keys = generateKeyPairSync('ed25519');
     this.#controlLedger = new EvidenceLedger({
       file: this.#evidenceFile,
@@ -184,7 +187,7 @@ export class DashboardControlPlane {
 
   pendingApprovals() {
     const s = this.summaryState();
-    const persisted = new Map((this.#store?.listApprovals() ?? []).map(a => [a.actionId, a]));
+    const persisted = new Map((this.#store?.listApprovals(this.#tenant) ?? []).map(a => [a.actionId, a]));
     return s.timeline
       .filter(t => t.final === 'REQUIRE_APPROVAL' && !persisted.has(t.actionId))
       .map(t => ({
@@ -214,6 +217,10 @@ export class DashboardControlPlane {
     if (entry.final !== 'REQUIRE_APPROVAL') {
       return { ok: false, code: 'ACTION_NOT_AWAITING_APPROVAL', status: 409 };
     }
+    const persisted = new Map((this.#store?.listApprovals(this.#tenant) ?? []).map(a => [a.actionId, a]));
+    if (persisted.has(input.actionId)) {
+      return { ok: false, code: 'ACTION_ALREADY_DECIDED', status: 409 };
+    }
 
     const decision: 'approved' | 'rejected' = input.approved ? 'approved' : 'rejected';
     this.#store?.saveApproval({
@@ -221,6 +228,7 @@ export class DashboardControlPlane {
       decision,
       decidedBy: input.approver,
       decidedAt: Date.now(),
+      tenant: this.#tenant,
     });
     this.#controlLedger.append('approval', {
       actionId: input.actionId,

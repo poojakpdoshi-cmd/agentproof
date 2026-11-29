@@ -125,6 +125,7 @@ export class AgentProofSDK {
       const promoters = options.promoters && options.promoters.length > 0 ? [...options.promoters] : ['security-operator'];
       const memory = new MemoryGuard({
         store,
+        tenant,
         policies: options.memoryPolicies ?? [{
           id: 'default-memory', tenant, session, namespaces: ['notes'],
           readers: [...agents, 'host-operator'], writers: agents, trustedWriters: ['host-operator'],

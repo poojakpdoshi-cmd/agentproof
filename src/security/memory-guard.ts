@@ -110,25 +110,27 @@ export class MemoryGuard {
   #ids: () => string;
   #store?: PersistentStateStore;
 
-  constructor(options: { policies: readonly MemoryPolicy[]; clock?: () => Date; ids?: () => string; store?: PersistentStateStore }) {
+  constructor(options: { policies: readonly MemoryPolicy[]; clock?: () => Date; ids?: () => string; store?: PersistentStateStore; tenant?: string }) {
     this.#clock = options.clock ?? (() => new Date());
     this.#ids = options.ids ?? (() => 'mem_' + randomUUID());
     this.#store = options.store;
     if (this.#store) {
-      for (const persistedPolicy of this.#store.loadMemoryPolicies()) {
-        this.#policies.set(persistedPolicy.id, parsePolicy(persistedPolicy));
+      for (const persistedPolicy of this.#store.loadMemoryPolicies(options.tenant)) {
+        const parsed = parsePolicy(persistedPolicy);
+        this.#policies.set(this.#policyKey(parsed.tenant, parsed.session, parsed.id), parsed);
       }
     }
     const seen = new Set<string>();
     for (const input of options.policies) {
       const policy = parsePolicy(input);
-      if (seen.has(policy.id)) throw new Error('Duplicate memory policy');
-      seen.add(policy.id);
-      this.#policies.set(policy.id, policy);
+      const policyKey = this.#policyKey(policy.tenant, policy.session, policy.id);
+      if (seen.has(policyKey)) throw new Error('Duplicate memory policy');
+      seen.add(policyKey);
+      this.#policies.set(policyKey, policy);
       this.#store?.saveMemoryPolicy(policy);
     }
     if (this.#store) {
-      const state = this.#store.loadMemoryState();
+      const state = this.#store.loadMemoryState(options.tenant);
       this.#partitionHead = state.heads;
       this.#entries = state.entries;
       this.#partitionLogs = state.logs;
@@ -139,8 +141,12 @@ export class MemoryGuard {
     }
   }
 
+  #policyKey(tenant: string, session: string, id: string): string {
+    return `${tenant}\u0000${session}\u0000${id}`;
+  }
+
   #authorize(context: MemoryContext, role: 'readers' | 'writers' | 'promoters', namespace?: string): MemoryPolicy {
-    const policy = this.#policies.get(context.policyId);
+    const policy = this.#policies.get(this.#policyKey(context.tenant, context.session, context.policyId));
     if (!policy || context.tenant !== policy.tenant || context.session !== policy.session || !policy[role].includes(context.principal)
       || (namespace !== undefined && !policy.namespaces.includes(namespace))) throw new Error('MEMORY_ACCESS_DENIED');
     return policy;
@@ -163,7 +169,7 @@ export class MemoryGuard {
   }
 
   write(input: { namespace: string; content: string; source: MemorySourceKind; sourceId: string }, context: MemoryContext): MemoryVersion {
-    const policy = this.#policies.get(context.policyId);
+    const policy = this.#policies.get(this.#policyKey(context.tenant, context.session, context.policyId));
     if (!policy || context.tenant !== policy.tenant || context.session !== policy.session || !policy.namespaces.includes(input.namespace)) {
       throw new Error('MEMORY_ACCESS_DENIED');
     }

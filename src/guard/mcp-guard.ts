@@ -70,15 +70,16 @@ export function mcpGuard(mandateInput: unknown, options: {
   const taskId = options.taskId ?? parsedMandate.id;
   const memoryPolicyId = options.memoryPolicies?.[0]?.id ?? 'mcp-default-memory';
 
-  const ledger = new EvidenceLedger({ file: options.evidence, key: options.key, store });
-  const identity = options.identity ?? new IdentityShield({ store });
+  const ledger = new EvidenceLedger({ file: options.evidence, key: options.key, store, stream: tenant });
+  const identity = options.identity ?? new IdentityShield({ store, tenant });
   const capabilityShield = options.capabilityShield ?? (options.capabilityRootKey || options.requireCapability
-    ? new CapabilityShield({ store })
+    ? new CapabilityShield({ store, tenant })
     : undefined);
   if (capabilityShield && options.capabilityRootKey) {
     capabilityShield.trustRoot(options.capabilityRootKey.issuer, options.capabilityRootKey.kid, options.capabilityRootKey.publicKey);
   }
   const memory = options.memory ?? new MemoryGuard({
+    tenant,
     store,
     policies: options.memoryPolicies ?? [{
       id: memoryPolicyId,
@@ -293,7 +294,7 @@ export function mcpGuard(mandateInput: unknown, options: {
     if (!h) return { ok: false, code: 'NO_PENDING_APPROVAL' };
     const r = runtime.approveHeld(actionId, approver, approved, h.action);
     if (!r.ok) return { ok: false, code: r.code };
-    store?.saveApproval({ actionId, decision: approved ? 'approved' : 'rejected', decidedBy: approver, decidedAt: Date.now(), mandateId: mandate.id });
+    store?.saveApproval({ actionId, decision: approved ? 'approved' : 'rejected', decidedBy: approver, decidedAt: Date.now(), mandateId: mandate.id, tenant });
     if (r.decision === 'rejected') { h.resolve({ allowed: false, reason: 'approval-rejected', tool: h.tool, actionId }); return { ok: true }; }
     h.resolve({ allowed: true, reason: 'approved', tool: h.tool, actionId, action: h.action, params: h.params });
     return { ok: true };

@@ -14,6 +14,7 @@ export type PersistedApproval = {
   decidedBy: string;
   decidedAt: number;
   mandateId?: string;
+  tenant?: string;
 };
 
 function sanitizeSqliteError(err: unknown): Error {
@@ -163,6 +164,9 @@ export class PersistentStateStore {
 
   // --- Identity Shield state ---
   static #scope(tenant: string | undefined, key: string): string {
+    if (tenant?.includes('\u0000')) {
+      throw new Error('STATE_STORE_INVALID_TENANT');
+    }
     return tenant && tenant !== 'default' ? `${tenant}\u0000${key}` : key;
   }
 
@@ -282,16 +286,18 @@ export class PersistentStateStore {
 
   // --- Memory Guard state ---
   saveMemoryPolicy(policy: MemoryPolicy): void {
+    const scopedPolicyId = `${policy.tenant}\u0000${policy.session}\u0000${policy.id}`;
     this.transaction(() => {
       this.#db.prepare('INSERT OR REPLACE INTO memory_policies (policy_id, policy_json) VALUES (?, ?)')
-        .run(policy.id, JSON.stringify(policy));
+        .run(scopedPolicyId, JSON.stringify(policy));
     });
   }
 
-  loadMemoryPolicies(): MemoryPolicy[] {
+  loadMemoryPolicies(tenant?: string): MemoryPolicy[] {
     this.#assertOpen();
     const rows = this.#db.prepare('SELECT policy_json FROM memory_policies').all() as { policy_json: string }[];
-    return rows.map(r => JSON.parse(r.policy_json) as MemoryPolicy);
+    const policies = rows.map(r => JSON.parse(r.policy_json) as MemoryPolicy);
+    return tenant === undefined ? policies : policies.filter(p => p.tenant === tenant);
   }
 
   appendMemoryVersion(partition: string, version: MemoryVersion): void {
@@ -303,17 +309,25 @@ export class PersistentStateStore {
     });
   }
 
-  loadMemoryState(): { heads: Map<string, string>; entries: Map<string, MemoryVersion[]>; logs: Map<string, MemoryVersion[]> } {
+  loadMemoryState(tenant?: string): { heads: Map<string, string>; entries: Map<string, MemoryVersion[]>; logs: Map<string, MemoryVersion[]> } {
     this.#assertOpen();
+    if (tenant?.includes('\u0000')) {
+      throw new Error('STATE_STORE_INVALID_TENANT');
+    }
+    const partitionPrefix = tenant !== undefined ? `${tenant}\u0000` : undefined;
     const heads = new Map<string, string>();
     const entries = new Map<string, MemoryVersion[]>();
     const logs = new Map<string, MemoryVersion[]>();
 
     const headRows = this.#db.prepare('SELECT partition, head FROM memory_partitions').all() as { partition: string; head: string }[];
-    for (const r of headRows) heads.set(r.partition, r.head);
+    for (const r of headRows) {
+      if (partitionPrefix !== undefined && !r.partition.startsWith(partitionPrefix)) continue;
+      heads.set(r.partition, r.head);
+    }
 
     const entryRows = this.#db.prepare('SELECT partition, id, entry_json FROM memory_entries ORDER BY seq ASC').all() as { partition: string; id: string; entry_json: string }[];
     for (const r of entryRows) {
+      if (partitionPrefix !== undefined && !r.partition.startsWith(partitionPrefix)) continue;
       let parsed: MemoryVersion;
       try {
         parsed = JSON.parse(r.entry_json) as MemoryVersion;
@@ -349,23 +363,32 @@ export class PersistentStateStore {
 
   // --- Control Plane persisted approvals ---
   saveApproval(approval: PersistedApproval): void {
+    const scopedActionId = PersistentStateStore.#scope(approval.tenant, approval.actionId);
     this.transaction(() => {
       this.#db.prepare('INSERT OR REPLACE INTO control_approvals (action_id, decision, decided_by, decided_at, mandate_id) VALUES (?, ?, ?, ?, ?)')
-        .run(approval.actionId, approval.decision, approval.decidedBy, approval.decidedAt, approval.mandateId ?? null);
+        .run(scopedActionId, approval.decision, approval.decidedBy, approval.decidedAt, approval.mandateId ?? null);
     });
   }
 
-  listApprovals(): PersistedApproval[] {
+  listApprovals(tenant?: string): PersistedApproval[] {
     this.#assertOpen();
+    if (tenant?.includes('\u0000')) {
+      throw new Error('STATE_STORE_INVALID_TENANT');
+    }
     const rows = this.#db.prepare('SELECT action_id, decision, decided_by, decided_at, mandate_id FROM control_approvals ORDER BY decided_at DESC').all() as Array<{
       action_id: string; decision: 'approved' | 'rejected'; decided_by: string; decided_at: number; mandate_id: string | null;
     }>;
-    return rows.map(r => ({
-      actionId: r.action_id,
+    const prefix = tenant && tenant !== 'default' ? `${tenant}\u0000` : undefined;
+    const filtered = prefix
+      ? rows.filter(r => r.action_id.startsWith(prefix))
+      : rows.filter(r => !r.action_id.includes('\u0000'));
+    return filtered.map(r => ({
+      actionId: prefix ? r.action_id.slice(prefix.length) : r.action_id,
       decision: r.decision,
       decidedBy: r.decided_by,
       decidedAt: r.decided_at,
       ...(r.mandate_id ? { mandateId: r.mandate_id } : {}),
+      ...(tenant ? { tenant } : {}),
     }));
   }
 }

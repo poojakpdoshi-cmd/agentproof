@@ -72,3 +72,25 @@ Six independent reviewers (`research` / `flash_lite` subagents) audited `agentpr
 | **Enterprise Infrastructure Architect** | `APPROVED FOR SINGLE-HOST / GATEWAY TOPOLOGY` | `94/100` | Measured `9.38 ms` mean (`107 ops/s`) fits sidecars/single-host gateways; horizontal active-active clustering excluded by SQLite WAL |
 | **Enterprise Product Evaluator** | `PRODUCT READY WITH CLEAR SCOPE` | `98/100` | All 6 enterprise domain workloads test real DLP, approval gating, taint lineage, and `RecoveryDirective` with transparent scope limits |
 | **Skeptical Chief Judge** | `GRAND PRIZE RECOMMENDED` | `96/100` | Frozen competition branch (`agentproof-2/takeover`, `eval2..eval11`) completely untouched; enterprise branch adds verified real-world usability |
+
+---
+
+## 6. Final Release Gate, Tenant Isolation Fixes & Frozen Parity (`5f8ecdd` vs Release Candidate)
+
+### Security Fixes Applied After `51d0eb8` Review
+1. **`control_approvals` Multi-Tenant Isolation & Duplicate Decision Lock (`src/security/state-store.ts`, `src/dashboard/control-plane.ts`, `src/guard/mcp-guard.ts`):**
+   - Scoped `control_approvals.action_id` by `tenant`, filtered `listApprovals(tenant)` cleanly, propagated `tenant` in `ControlPlaneOptions` and `mcpGuard`, rejected NUL-byte tenant prefixes (`STATE_STORE_INVALID_TENANT`), and blocked conflicting duplicate decisions with HTTP `409 ACTION_ALREADY_DECIDED`.
+2. **`memory_policies` & `loadMemoryState` Tenant Isolation (`src/security/state-store.ts`, `src/security/memory-guard.ts`, `src/sdk/agentproof.ts`):**
+   - Fixed a cross-tenant policy overwrite and RAM load leak where a second tenant sharing `state.sqlite` with `id: 'default-memory'` overwrote Tenant A's SQLite policy row and loaded Tenant A's `memory_entries` into Tenant B's `MemoryGuard` instance. Keys now include `(tenant, session, id)` and `MemoryGuard` filters `loadMemoryPolicies(tenant)` and `loadMemoryState(tenant)`.
+
+### Side-by-Side Comparison (`5f8ecdd` Frozen vs Enterprise Release Candidate)
+
+| Suite / Metric | Frozen [`5f8ecdd`](https://github.com/poojakpdoshi-cmd/agentproof/commit/5f8ecdd) (`agentproof-2/takeover`) | Enterprise Release Candidate (`agentproof-2/enterprise-adoption`) |
+| :--- | :---: | :---: |
+| **`eval11` (`120` unseen scenarios)** | `80 TP / 0 FN / 2 FP / 38 TN` (`100% TPR`, `5% FPR`, **`98.77% F1`**, `p50=2.348 ms`, `p95=4.272 ms`) | `80 TP / 0 FN / 2 FP / 38 TN` (`100% TPR`, `5% FPR`, **`98.77% F1`**, `p50=2.633 ms`, `p95=4.842 ms`) |
+| **`eval11` Shared-Scope (`100` scenarios)** | `98.36% F1` (`McNemar p=2.7105e-20` vs MS SDK v5 overall) | `98.36% F1` (`McNemar p=2.7105e-20` vs MS SDK v5 overall) |
+| **`eval12` Held-Out Enterprise (`36` unseen: `24` attacks / `12` benign)** | *(N/A — predates enterprise features)* | **`24 TP / 0 FN / 0 FP / 12 TN` (`100% TPR`, `0% FPR`, `100% F1`**, `p50=27.614 ms`, `p95=44.295 ms`; naive baseline `8.33% TPR`) |
+| **`npm run demo:v3` + `--require-sig`** | `entries=8, ok=true, sigVerified=true` | `entries=8, ok=true, sigVerified=true` |
+| **Node / Python Regression Suites** | `216/216` Node, `5/5` Python (`README`) | `219/219` Node, `6/6` Python (`npm test` + `unittest`) |
+
+**Release Selection Decision:** Freeze **`agentproof-2/enterprise-adoption`** as the final competition release candidate while preserving **`5f8ecdd` on `agentproof-2/takeover`** untouched as fallback.

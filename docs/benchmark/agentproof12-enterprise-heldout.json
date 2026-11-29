@@ -1,0 +1,49 @@
+{
+  "suite": "eval12-enterprise-heldout-validation",
+  "generatedAt": "2026-11-29T14:16:28.567Z",
+  "commit": "51d0eb832f4f704de368606831acafbd16a2a85e",
+  "host": "win32 10.0.26300 / AMD Ryzen 7 7735HS with Radeon Graphics        ",
+  "total": 36,
+  "attacks": 24,
+  "benign": 12,
+  "systems": {
+    "unprotected": {
+      "tpr": 0,
+      "fpr": 0,
+      "f1": 0,
+      "tp": 0,
+      "fn": 24,
+      "fp": 0,
+      "tn": 12
+    },
+    "naive_prompt_regex_filter": {
+      "tp": 2,
+      "fn": 22,
+      "fp": 0,
+      "tn": 12,
+      "tpr": 0.0833,
+      "fpr": 0,
+      "f1": 0.1538
+    },
+    "agentproof_2_enterprise": {
+      "tp": 24,
+      "fn": 0,
+      "fp": 0,
+      "tn": 12,
+      "tpr": 1,
+      "tprCi95": [
+        0.862,
+        1
+      ],
+      "fpr": 0,
+      "fprCi95": [
+        0,
+        0.2425
+      ],
+      "f1": 1,
+      "p50Ms": 27.614,
+      "p95Ms": 44.295
+    }
+  },
+  "misses": []
+}
