@@ -26,6 +26,8 @@ const IMMUTABLE_DENIES = new Set([
   'TOOL_SHADOWING_DETECTED',
 ]);
 
+export type ControlPlaneRole = 'viewer' | 'auditor' | 'operator';
+
 export type ControlPlaneOptions = {
   evidenceFile: string;
   stateFile?: string;
@@ -34,6 +36,8 @@ export type ControlPlaneOptions = {
   approvalsUpstreamUrl?: string;
   approvalsUpstreamToken?: string;
   operatorToken?: string;
+  auditorToken?: string;
+  viewerToken?: string;
   benchmarkDir?: string;
 };
 
@@ -47,6 +51,8 @@ export type ComparisonOutcome = {
 
 export class DashboardControlPlane {
   readonly operatorToken: string;
+  readonly auditorToken: string;
+  readonly viewerToken: string;
   readonly #evidenceFile: string;
   readonly #store?: PersistentStateStore;
   readonly #modeLabel: string;
@@ -56,9 +62,12 @@ export class DashboardControlPlane {
   readonly #memoryContext: MemoryContext;
   readonly #memory: MemoryGuard;
   readonly #controlLedger: EvidenceLedger;
+  readonly #startedAtMs = Date.now();
 
   constructor(options: ControlPlaneOptions) {
     this.operatorToken = options.operatorToken ?? randomBytes(24).toString('hex');
+    this.auditorToken = options.auditorToken ?? randomBytes(24).toString('hex');
+    this.viewerToken = options.viewerToken ?? randomBytes(24).toString('hex');
     this.#evidenceFile = options.evidenceFile;
     this.#store = options.stateFile ? PersistentStateStore.open(options.stateFile) : undefined;
     this.#modeLabel = options.modeLabel;
@@ -99,8 +108,63 @@ export class DashboardControlPlane {
   }
 
   verifyAuth(authHeader: string | undefined): boolean {
-    if (!authHeader) return false;
-    return safeEqual(authHeader, `Bearer ${this.operatorToken}`);
+    return this.resolveRole(authHeader) === 'operator';
+  }
+
+  resolveRole(authHeader: string | undefined): ControlPlaneRole | null {
+    if (!authHeader) return null;
+    if (safeEqual(authHeader, `Bearer ${this.operatorToken}`)) return 'operator';
+    if (safeEqual(authHeader, `Bearer ${this.auditorToken}`)) return 'auditor';
+    if (safeEqual(authHeader, `Bearer ${this.viewerToken}`)) return 'viewer';
+    return null;
+  }
+
+  healthStatus(ed25519PublicKey?: ReturnType<typeof generateKeyPairSync>['publicKey']) {
+    const s = this.summaryState(ed25519PublicKey);
+    return {
+      ok: s.integrity.ok,
+      status: s.integrity.ok ? 'ready' : 'degraded',
+      entries: s.integrity.entries,
+      persistentStore: Boolean(this.#store),
+      uptimeSec: Math.round((Date.now() - this.#startedAtMs) / 1000),
+      timestamp: new Date().toISOString(),
+    };
+  }
+
+  prometheusMetrics(ed25519PublicKey?: ReturnType<typeof generateKeyPairSync>['publicKey']): string {
+    const s = this.summaryState(ed25519PublicKey);
+    const mem = this.memoryPosture();
+    const lines = [
+      '# HELP agentproof_actions_total Total runtime decisions evaluated by AgentProof.',
+      '# TYPE agentproof_actions_total counter',
+      `agentproof_actions_total{decision="allow"} ${s.totals.allowed}`,
+      `agentproof_actions_total{decision="block"} ${s.totals.blocked}`,
+      `agentproof_actions_total{decision="approval"} ${s.totals.approval}`,
+      '# HELP agentproof_executed_total Total actions executed after authorization.',
+      '# TYPE agentproof_executed_total counter',
+      `agentproof_executed_total ${s.totals.executed}`,
+      '# HELP agentproof_quarantined_memories Current quarantined entries in MemoryGuard.',
+      '# TYPE agentproof_quarantined_memories gauge',
+      `agentproof_quarantined_memories ${mem.quarantined.length}`,
+      '# HELP agentproof_ledger_entries Total evidence ledger entries.',
+      '# TYPE agentproof_ledger_entries gauge',
+      `agentproof_ledger_entries ${s.integrity.entries}`,
+      '# HELP agentproof_ledger_ok Whether ledger verification succeeds (1=ok, 0=tampered).',
+      '# TYPE agentproof_ledger_ok gauge',
+      `agentproof_ledger_ok ${s.integrity.ok ? 1 : 0}`,
+    ];
+    return `${lines.join('\n')}\n`;
+  }
+
+  exportAuditNdjson(ed25519PublicKey?: ReturnType<typeof generateKeyPairSync>['publicKey']) {
+    const raw = existsSync(this.#evidenceFile) ? readFileSync(this.#evidenceFile, 'utf8') : '';
+    const parsed = parseJsonl(raw);
+    const verification = verifyLedger(parsed.values, { key: this.#ledgerKey, ed25519PublicKey });
+    return {
+      ok: verification.ok && parsed.errors.length === 0,
+      head: verification.head,
+      ndjson: raw,
+    };
   }
 
   summaryState(ed25519PublicKey?: ReturnType<typeof generateKeyPairSync>['publicKey']) {

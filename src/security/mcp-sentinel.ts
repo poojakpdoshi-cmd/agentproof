@@ -151,11 +151,13 @@ export function scanToolDefinitions(tools: readonly McpToolDefinition[], otherPi
 export class McpSentinel {
   #pins = new Map<string, McpPin>();
   #store?: PersistentStateStore;
+  #tenant?: string;
 
-  constructor(options: { store?: PersistentStateStore } = {}) {
+  constructor(options: { store?: PersistentStateStore; tenant?: string } = {}) {
     this.#store = options.store;
+    this.#tenant = options.tenant;
     if (this.#store) {
-      for (const pin of this.#store.loadMcpPins()) {
+      for (const pin of this.#store.loadMcpPins(this.#tenant)) {
         this.#pins.set(pin.identity.id, {
           identity: normalizeIdentity(pin.identity),
           tools: normalizeTools(pin.tools),
@@ -194,7 +196,7 @@ export class McpSentinel {
     const pinDigest = digest({ identity, tools });
     const pin: McpPin = { identity, tools, digest: pinDigest, approvedBy };
     this.#pins.set(identity.id, pin);
-    this.#store?.saveMcpPin(identity.id, pin);
+    this.#store?.saveMcpPin(identity.id, pin, this.#tenant);
     return pinDigest;
   }
 
@@ -211,7 +213,7 @@ export class McpSentinel {
       const existing = this.#pins.get(identity.id);
       if (existing) {
         existing.quarantined = decision;
-        this.#store?.saveMcpPin(identity.id, existing);
+        this.#store?.saveMcpPin(identity.id, existing, this.#tenant);
       }
       return decision;
     }
@@ -223,14 +225,14 @@ export class McpSentinel {
       const decision = Object.freeze({ allowed: false, code: 'SERVER_IDENTITY_CHANGED' as const,
         approvedDigest: pin.digest, observedDigest });
       pin.quarantined = decision;
-      this.#store?.saveMcpPin(identity.id, pin);
+      this.#store?.saveMcpPin(identity.id, pin, this.#tenant);
       return decision;
     }
     if (observedDigest !== pin.digest) {
       const decision = Object.freeze({ allowed: false, code: 'TOOL_DEFINITIONS_CHANGED' as const,
         approvedDigest: pin.digest, observedDigest, changes: changes(pin.tools, tools) });
       pin.quarantined = decision;
-      this.#store?.saveMcpPin(identity.id, pin);
+      this.#store?.saveMcpPin(identity.id, pin, this.#tenant);
       return decision;
     }
     return Object.freeze({ allowed: true, code: 'TRUSTED', approvedDigest: pin.digest, observedDigest });

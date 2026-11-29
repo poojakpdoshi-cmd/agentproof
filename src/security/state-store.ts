@@ -162,41 +162,49 @@ export class PersistentStateStore {
   }
 
   // --- Identity Shield state ---
-  consumeIdentityJti(jti: string, subject: string, iat: number, exp: number, nowSec: number): { ok: true } | { ok: false; code: 'CREDENTIAL_REVOKED' | 'CREDENTIAL_REPLAY' } {
+  static #scope(tenant: string | undefined, key: string): string {
+    return tenant && tenant !== 'default' ? `${tenant}\u0000${key}` : key;
+  }
+
+  consumeIdentityJti(jti: string, subject: string, iat: number, exp: number, nowSec: number, tenant?: string): { ok: true } | { ok: false; code: 'CREDENTIAL_REVOKED' | 'CREDENTIAL_REPLAY' } {
+    const scopedJti = PersistentStateStore.#scope(tenant, jti);
+    const scopedSubj = PersistentStateStore.#scope(tenant, subject);
     return this.transaction(() => {
       this.#db.prepare('DELETE FROM identity_used_jti WHERE expires_at < ?').run(nowSec);
       this.#db.prepare('DELETE FROM identity_revoked_jti WHERE expires_at < ?').run(nowSec);
 
-      const revokedJti = this.#db.prepare('SELECT 1 FROM identity_revoked_jti WHERE jti = ?').get(jti);
+      const revokedJti = this.#db.prepare('SELECT 1 FROM identity_revoked_jti WHERE jti = ?').get(scopedJti);
       if (revokedJti) return { ok: false, code: 'CREDENTIAL_REVOKED' };
 
-      const subjRow = this.#db.prepare('SELECT revoked_at FROM identity_subject_revoked WHERE subject = ?').get(subject) as { revoked_at?: number } | undefined;
+      const subjRow = this.#db.prepare('SELECT revoked_at FROM identity_subject_revoked WHERE subject = ?').get(scopedSubj) as { revoked_at?: number } | undefined;
       if (subjRow && typeof subjRow.revoked_at === 'number' && iat <= subjRow.revoked_at) {
         return { ok: false, code: 'CREDENTIAL_REVOKED' };
       }
 
-      const used = this.#db.prepare('SELECT 1 FROM identity_used_jti WHERE jti = ?').get(jti);
+      const used = this.#db.prepare('SELECT 1 FROM identity_used_jti WHERE jti = ?').get(scopedJti);
       if (used) return { ok: false, code: 'CREDENTIAL_REPLAY' };
 
       const countRow = this.#db.prepare('SELECT COUNT(*) AS cnt FROM identity_used_jti').get() as { cnt: number };
       if ((countRow?.cnt ?? 0) >= 50_000) return { ok: false, code: 'CREDENTIAL_REPLAY' };
 
-      this.#db.prepare('INSERT INTO identity_used_jti (jti, expires_at) VALUES (?, ?)').run(jti, exp);
+      this.#db.prepare('INSERT INTO identity_used_jti (jti, expires_at) VALUES (?, ?)').run(scopedJti, exp);
       return { ok: true };
     });
   }
 
-  revokeIdentityJti(jti: string, expiresAt: number): void {
+  revokeIdentityJti(jti: string, expiresAt: number, tenant?: string): void {
+    const scopedJti = PersistentStateStore.#scope(tenant, jti);
     this.transaction(() => {
-      this.#db.prepare('INSERT OR REPLACE INTO identity_revoked_jti (jti, expires_at) VALUES (?, ?)').run(jti, expiresAt);
+      this.#db.prepare('INSERT OR REPLACE INTO identity_revoked_jti (jti, expires_at) VALUES (?, ?)').run(scopedJti, expiresAt);
     });
   }
 
-  revokeIdentitySubject(subject: string, revokedAt: number): void {
+  revokeIdentitySubject(subject: string, revokedAt: number, tenant?: string): void {
+    const scopedSubj = PersistentStateStore.#scope(tenant, subject);
     this.transaction(() => {
-      const existing = this.#db.prepare('SELECT revoked_at FROM identity_subject_revoked WHERE subject = ?').get(subject) as { revoked_at?: number } | undefined;
+      const existing = this.#db.prepare('SELECT revoked_at FROM identity_subject_revoked WHERE subject = ?').get(scopedSubj) as { revoked_at?: number } | undefined;
       const merged = Math.max(existing?.revoked_at ?? -Infinity, revokedAt);
-      this.#db.prepare('INSERT OR REPLACE INTO identity_subject_revoked (subject, revoked_at) VALUES (?, ?)').run(subject, merged);
+      this.#db.prepare('INSERT OR REPLACE INTO identity_subject_revoked (subject, revoked_at) VALUES (?, ?)').run(scopedSubj, merged);
     });
   }
 
@@ -209,47 +217,61 @@ export class PersistentStateStore {
   }
 
   // --- Capability Shield state ---
-  revokeCapabilityBlock(blockId: string, revokedAt = Math.floor(Date.now() / 1000)): void {
+  revokeCapabilityBlock(blockId: string, revokedAt = Math.floor(Date.now() / 1000), tenant?: string): void {
+    const scopedBlock = PersistentStateStore.#scope(tenant, blockId);
     this.transaction(() => {
-      this.#db.prepare('INSERT OR REPLACE INTO capability_revoked_blocks (block_id, revoked_at) VALUES (?, ?)').run(blockId, revokedAt);
+      this.#db.prepare('INSERT OR REPLACE INTO capability_revoked_blocks (block_id, revoked_at) VALUES (?, ?)').run(scopedBlock, revokedAt);
     });
   }
 
-  revokeCapabilityAgent(agentId: string, revokedAt = Math.floor(Date.now() / 1000)): void {
+  revokeCapabilityAgent(agentId: string, revokedAt = Math.floor(Date.now() / 1000), tenant?: string): void {
+    const scopedAgent = PersistentStateStore.#scope(tenant, agentId);
     this.transaction(() => {
-      this.#db.prepare('INSERT OR REPLACE INTO capability_revoked_agents (agent_id, revoked_at) VALUES (?, ?)').run(agentId, revokedAt);
+      this.#db.prepare('INSERT OR REPLACE INTO capability_revoked_agents (agent_id, revoked_at) VALUES (?, ?)').run(scopedAgent, revokedAt);
     });
   }
 
-  isCapabilityBlockRevoked(blockId: string): boolean {
+  isCapabilityBlockRevoked(blockId: string, tenant?: string): boolean {
     this.#assertOpen();
-    return Boolean(this.#db.prepare('SELECT 1 FROM capability_revoked_blocks WHERE block_id = ?').get(blockId));
+    return Boolean(this.#db.prepare('SELECT 1 FROM capability_revoked_blocks WHERE block_id = ?').get(PersistentStateStore.#scope(tenant, blockId)));
   }
 
-  isCapabilityAgentRevoked(agentId: string): boolean {
+  isCapabilityAgentRevoked(agentId: string, tenant?: string): boolean {
     this.#assertOpen();
-    return Boolean(this.#db.prepare('SELECT 1 FROM capability_revoked_agents WHERE agent_id = ?').get(agentId));
+    return Boolean(this.#db.prepare('SELECT 1 FROM capability_revoked_agents WHERE agent_id = ?').get(PersistentStateStore.#scope(tenant, agentId)));
   }
 
-  listCapabilityRevocations(): { blocks: string[]; agents: string[] } {
+  listCapabilityRevocations(tenant?: string): { blocks: string[]; agents: string[] } {
     this.#assertOpen();
-    const blocks = (this.#db.prepare('SELECT block_id FROM capability_revoked_blocks ORDER BY revoked_at ASC').all() as { block_id: string }[]).map(r => r.block_id);
-    const agents = (this.#db.prepare('SELECT agent_id FROM capability_revoked_agents ORDER BY revoked_at ASC').all() as { agent_id: string }[]).map(r => r.agent_id);
-    return { blocks, agents };
+    const rawBlocks = (this.#db.prepare('SELECT block_id FROM capability_revoked_blocks ORDER BY revoked_at ASC').all() as { block_id: string }[]).map(r => r.block_id);
+    const rawAgents = (this.#db.prepare('SELECT agent_id FROM capability_revoked_agents ORDER BY revoked_at ASC').all() as { agent_id: string }[]).map(r => r.agent_id);
+    const filter = (items: string[]) => {
+      if (tenant === undefined) return items;
+      if (tenant === 'default') return items.filter(k => !k.includes('\u0000'));
+      const prefix = `${tenant}\u0000`;
+      return items.filter(k => k.startsWith(prefix)).map(k => k.slice(prefix.length));
+    };
+    return { blocks: filter(rawBlocks), agents: filter(rawAgents) };
   }
 
   // --- MCP Sentinel state ---
-  saveMcpPin(serverId: string, pin: StoredMcpPin): void {
+  saveMcpPin(serverId: string, pin: StoredMcpPin, tenant?: string): void {
+    const scopedId = PersistentStateStore.#scope(tenant, serverId);
     this.transaction(() => {
       this.#db.prepare('INSERT OR REPLACE INTO mcp_pins (server_id, pin_json, updated_at) VALUES (?, ?, ?)')
-        .run(serverId, JSON.stringify(pin), Date.now());
+        .run(scopedId, JSON.stringify(pin), Date.now());
     });
   }
 
-  loadMcpPins(): StoredMcpPin[] {
+  loadMcpPins(tenant?: string): StoredMcpPin[] {
     this.#assertOpen();
-    const rows = this.#db.prepare('SELECT pin_json FROM mcp_pins ORDER BY server_id ASC').all() as { pin_json: string }[];
-    return rows.map(r => {
+    const rows = this.#db.prepare('SELECT server_id, pin_json FROM mcp_pins ORDER BY server_id ASC').all() as { server_id: string; pin_json: string }[];
+    const filtered = tenant === undefined
+      ? rows
+      : tenant === 'default'
+        ? rows.filter(r => !r.server_id.includes('\u0000'))
+        : rows.filter(r => r.server_id.startsWith(`${tenant}\u0000`));
+    return filtered.map(r => {
       try {
         return JSON.parse(r.pin_json) as StoredMcpPin;
       } catch (err) {

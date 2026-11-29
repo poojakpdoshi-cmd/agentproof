@@ -115,10 +115,12 @@ export class IdentityShield {
   #subjectRevokedAt = new Map<string, number>();
   #clock: () => Date;
   #store?: PersistentStateStore;
+  #tenant?: string;
 
-  constructor(options: { clock?: () => Date; store?: PersistentStateStore } = {}) {
+  constructor(options: { clock?: () => Date; store?: PersistentStateStore; tenant?: string } = {}) {
     this.#clock = options.clock ?? (() => new Date());
     this.#store = options.store;
+    this.#tenant = options.tenant;
   }
 
   trustIssuer(options: { issuer: string; kid: string; publicKey: CryptoKey; maxTtlSeconds?: number }): void {
@@ -139,13 +141,13 @@ export class IdentityShield {
   revokeCredential(jti: string, expiresAt = Number.MAX_SAFE_INTEGER): void {
     checkedClaim(jti, 'JWT id');
     this.#revoked.set(jti, expiresAt);
-    this.#store?.revokeIdentityJti(jti, expiresAt);
+    this.#store?.revokeIdentityJti(jti, expiresAt, this.#tenant);
   }
 
   revokeSubject(issuer: string, subject: string, issuedBefore = Math.floor(this.#clock().getTime() / 1000)): void {
     const subjectKey = `${checkedAudience(issuer)}\u0000${checkedClaim(subject, 'subject')}`;
     this.#subjectRevokedAt.set(subjectKey, issuedBefore);
-    this.#store?.revokeIdentitySubject(subjectKey, issuedBefore);
+    this.#store?.revokeIdentitySubject(subjectKey, issuedBefore, this.#tenant);
   }
 
   #prune(now: number): void {
@@ -195,7 +197,7 @@ export class IdentityShield {
     const now = Math.floor(this.#clock().getTime() / 1000);
     if (this.#store) {
       const subjectKey = `${request.issuer}\u0000${payload.sub}`;
-      const persisted = this.#store.consumeIdentityJti(payload.jti, subjectKey, payload.iat, payload.exp, now);
+      const persisted = this.#store.consumeIdentityJti(payload.jti, subjectKey, payload.iat, payload.exp, now, this.#tenant);
       if (!persisted.ok) return { ok: false, code: persisted.code };
     } else {
       this.#prune(now);

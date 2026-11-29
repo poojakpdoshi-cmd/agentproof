@@ -15,6 +15,7 @@ from agentproof import (  # noqa: E402
     AgentProofBlockedError,
     AgentProofClient,
     AgentProofRpcError,
+    GuardedToolRegistry,
     guard_tool,
     mcp_proxy_command,
     wrap_crewai_tool,
@@ -327,6 +328,80 @@ class AgentProofPythonSdkTests(unittest.TestCase):
                 with self.assertRaises(AgentProofRpcError) as timeout_ctx:
                     slow_client.call("ping")
                 self.assertIn("timed out", str(timeout_ctx.exception).lower())
+
+    def test_guarded_tool_registry_openai_dispatch_and_async_langgraph(self) -> None:
+        import asyncio
+
+        mandate = {
+            "id": "py-reg-m1",
+            "subject": {"agent": "oai-py", "user": "alice"},
+            "objective": "Write notes/out.txt safely",
+            "expiresAt": "2099-01-01T00:00:00Z",
+            "allow": [{"tools": ["write_file"], "resources": ["notes/out.txt"]}],
+            "thresholds": {"approval": 25, "block": 50},
+        }
+        with AgentProofClient.connect(
+            bridge_path=ROOT / "src" / "runtime-bridge.ts",
+            tenant="acme",
+            session="reg-s",
+            agents=["oai-py"],
+        ) as ap:
+            cap = ap.issue_root_capability(
+                agent="oai-py",
+                task_id="reg-t1",
+                objective=mandate["objective"],
+                caveats={"tools": ["write_file"], "resourcePrefixes": ["notes/"], "maxSensitivity": "public", "ttlSeconds": 300},
+            )
+            rt = ap.create_runtime(mandate=mandate, task_id="reg-t1")
+
+            def cred(scope: str) -> str:
+                return ap.issue_step_credential(subject="oai-py", task_id="reg-t1", scopes=[scope])["token"]
+
+            reg = GuardedToolRegistry(client=ap, runtime_id=rt, credential_provider=cred, capability_token=cap["token"])
+            reg.register(
+                "write_file",
+                lambda path, data: f"SAVED:{path}:{len(data)}",
+                description="Write file",
+                parameters={"type": "object", "properties": {"path": {"type": "string"}, "data": {"type": "string"}}},
+            )
+            self.assertEqual(len(reg.openai_tools()), 1)
+
+            blocked_json = json.loads(
+                reg.dispatch_openai_tool_call({"function": {"name": "write_file", "arguments": json.dumps({"path": "notes/wrong.txt", "data": "x"})}})
+            )
+            self.assertTrue(blocked_json["blocked"])
+            self.assertIn("notes/out.txt", blocked_json["directive"]["suggestedTargets"])
+
+            ok_json = json.loads(
+                reg.dispatch_openai_tool_call({"function": {"name": "write_file", "arguments": json.dumps({"path": "notes/out.txt", "data": "ok"})}})
+            )
+            self.assertTrue(ok_json["ok"])
+            self.assertEqual(ok_json["result"], "SAVED:notes/out.txt:2")
+
+            unknown_json = json.loads(reg.execute_json("exfil_shell", {"cmd": "whoami"}))
+            self.assertTrue(unknown_json["blocked"])
+            self.assertEqual(unknown_json["code"], "UNKNOWN_TOOL")
+
+            class AsyncTool:
+                name = "write_file"
+
+                async def coroutine(self, path: str, data: str) -> str:
+                    return f"ASYNC:{path}:{data}"
+
+            async_wrapped = wrap_langgraph_tools([AsyncTool()], client=ap, runtime_id=rt, credential_provider=cred, capability_token=cap["token"])[0]
+            self.assertEqual(asyncio.run(async_wrapped.coroutine(path="notes/out.txt", data="hi")), "ASYNC:notes/out.txt:hi")
+            with self.assertRaises(AgentProofBlockedError):
+                asyncio.run(async_wrapped.coroutine(path="notes/other.txt", data="hi"))
+
+            bad_json = json.loads(reg.execute_json("write_file", "{not-json"))
+            self.assertFalse(bad_json["ok"])
+            self.assertIn("Invalid tool arguments", bad_json["error"])
+            self.assertIsNotNone(bad_json["expectedParameters"])
+
+            mismatch_json = json.loads(reg.execute_json("write_file", json.dumps({"path": "notes/out.txt", "content": "wrong_key"})))
+            self.assertFalse(mismatch_json["ok"])
+            self.assertIn("Argument mismatch", mismatch_json["error"])
+            self.assertIn("data", mismatch_json["expectedParameters"]["properties"])
 
 
 if __name__ == "__main__":

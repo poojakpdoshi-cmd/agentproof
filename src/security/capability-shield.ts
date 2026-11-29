@@ -347,12 +347,14 @@ export class CapabilityShield {
   #revokedAgents = new Set<string>();
   #clock: () => Date;
   #store?: PersistentStateStore;
+  #tenant?: string;
 
-  constructor(options: { clock?: () => Date; store?: PersistentStateStore } = {}) {
+  constructor(options: { clock?: () => Date; store?: PersistentStateStore; tenant?: string } = {}) {
     this.#clock = options.clock ?? (() => new Date());
     this.#store = options.store;
+    this.#tenant = options.tenant;
     if (this.#store) {
-      const { blocks, agents } = this.#store.listCapabilityRevocations();
+      const { blocks, agents } = this.#store.listCapabilityRevocations(this.#tenant);
       for (const b of blocks) this.#revokedIds.add(b);
       for (const a of agents) this.#revokedAgents.add(a);
     }
@@ -367,17 +369,17 @@ export class CapabilityShield {
 
   revokeBlock(id: string): void {
     this.#revokedIds.add(id);
-    this.#store?.revokeCapabilityBlock(id, Math.floor(this.#clock().getTime() / 1000));
+    this.#store?.revokeCapabilityBlock(id, Math.floor(this.#clock().getTime() / 1000), this.#tenant);
   }
   revokeAgent(agent: string): void {
     this.#revokedAgents.add(agent);
-    this.#store?.revokeCapabilityAgent(agent, Math.floor(this.#clock().getTime() / 1000));
+    this.#store?.revokeCapabilityAgent(agent, Math.floor(this.#clock().getTime() / 1000), this.#tenant);
   }
 
   #isRevoked(blockId: string, agent: string): boolean {
     if (this.#revokedIds.has(blockId) || this.#revokedAgents.has(agent)) return true;
     if (!this.#store) return false;
-    return this.#store.isCapabilityBlockRevoked(blockId) || this.#store.isCapabilityAgentRevoked(agent);
+    return this.#store.isCapabilityBlockRevoked(blockId, this.#tenant) || this.#store.isCapabilityAgentRevoked(agent, this.#tenant);
   }
 
   verifyChain(token: unknown, context: { issuer: string; taskId: string; objective?: string; objectiveDigest?: string }):

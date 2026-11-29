@@ -50,6 +50,34 @@ Protect any MCP stdio server directly with `--mandate` and SQLite persistence:
 node dist/mcp-proxy.js --mandate examples/demo-mandate.json --hardened --sentinel --state ap.sqlite --evidence evidence.jsonl -- node examples/dummy-mcp-server.js
 ```
 
+## 5-Minute Enterprise Setup & Multi-Tenant Operations (`agentproof-2/enterprise-adoption`)
+
+Generate hardened mandates, tool contracts, and ready-to-paste client MCP configs for **Claude Desktop**, **Cursor**, and **Claude Code** in under 1 second:
+
+```sh
+node dist/setup.js --preset coding-agent --dir .agentproof --client all -- npx -y @modelcontextprotocol/server-filesystem .
+# Presets: coding-agent | corporate-email | finance | healthcare | crm-support | multi-agent
+# Validate custom bundles before rollout:
+node dist/setup.js --validate .agentproof/mandate.json --contracts .agentproof/contracts.json
+```
+
+Client MCP config merge targets:
+- **Claude Code:** project `.mcp.json` (merge from `.agentproof/claude-code.mcp.json`) or `claude mcp add`
+- **Cursor:** `.cursor/mcp.json` or `~/.cursor/mcp.json` (merge from `.agentproof/cursor.mcp.json`)
+- **Claude Desktop:** `%APPDATA%\Claude\claude_desktop_config.json` (Windows) or `~/Library/Application Support/Claude/claude_desktop_config.json` (macOS)
+
+Python SDK installation (`GuardedToolRegistry` / `AgentProofClient`):
+
+```sh
+pip install -e ./python   # or set PYTHONPATH=python/src
+```
+
+Enterprise capabilities added in `agentproof-2/enterprise-adoption`:
+- **Live Client Integrations:** End-to-end `@modelcontextprotocol/sdk` proxy (`dist/mcp-proxy.js`) tested via generated `.agentproof/claude-code.mcp.json` (`1.134 s` clean-room setup + allow/block + evidence verify), and real installed Python `openai` SDK Chat Completions tool-calling (`GuardedToolRegistry`, [`examples/live-openai-sdk.py`](examples/live-openai-sdk.py)) verified live with Ollama `qwen2.5:1.5b`. *(Note: `langgraph`, `crewai`, and `openai-agents` wrappers in [`python/src/agentproof/adapters.py`](python/src/agentproof/adapters.py) are tested with local stubs/async mocks; those upstream PyPI frameworks are not installed in the test environment.)*
+- **Multi-Tenant State & Ledger Isolation:** Shared SQLite WAL stores (`state.sqlite`) scope JTI replay protection, IBACT revocations, MCP server pins, and `EvidenceLedger` streams by `tenant` (`test/enterprise-adoption.test.ts`).
+- **RBAC Control Plane & Telemetry:** Role-scoped bearer tokens (`viewerToken`, `auditorToken`, `operatorToken`), `GET /healthz`, Prometheus `GET /metrics`, and SIEM `GET /api/audit/export` (`application/x-ndjson` + `X-AgentProof-Ledger-Ok`).
+- **6-Domain Enterprise Workloads:** [`examples/enterprise-workloads/run-workloads.ts`](examples/enterprise-workloads/run-workloads.ts) demonstrates legitimate workflow execution, attack prevention, autonomous `RecoveryDirective` recovery, human approval gating, and Ed25519 ledger verification across corporate email DLP, financial IBAN treasury auth, dev workspace copilot, HIPAA healthcare triage, CRM support, and multi-agent IBACT delegation. See [ENTERPRISE_ADOPTION_REPORT](docs/agentproof-2/ENTERPRISE_ADOPTION_REPORT.md) for measured metrics, onboarding findings, and honest deployment scope.
+
 ## Summary of Verified Results (Distinguishing Custom vs. Live / Official Suites)
 
 1. **Custom Synthetic Blind Benchmarks (Frozen RC `f08ecb8`, [agentproof11-eval.json](docs/benchmark/agentproof11-eval.json)):**
@@ -73,7 +101,7 @@ node dist/mcp-proxy.js --mandate examples/demo-mandate.json --hardened --sentine
 [GRAND_PRIZE_PROGRAM_REPORT](docs/agentproof-2/GRAND_PRIZE_PROGRAM_REPORT.md) · [COMPETITION_READINESS](docs/agentproof-2/COMPETITION_READINESS.md) ·
 [JUDGE_SCORECARD](docs/agentproof-2/JUDGE_SCORECARD.md) · [JUDGE_QA](docs/agentproof-2/JUDGE_QA.md) · [THREE_MINUTE_DEMO](docs/agentproof-2/THREE_MINUTE_DEMO.md) ·
 [BENCHMARK_RESULTS](BENCHMARK_RESULTS.md) · [COMPETITOR_ANALYSIS](COMPETITOR_ANALYSIS.md) · [REPAIR_ENGINE](REPAIR_ENGINE.md) ·
-[ROADMAP](docs/agentproof-2/ROADMAP.md) · [VULNERABILITY_REGISTER](docs/agentproof-2/VULNERABILITY_REGISTER.md) · [DECISION_LOG](docs/agentproof-2/DECISION_LOG.md)
+[ROADMAP](docs/agentproof-2/ROADMAP.md) · [VULNERABILITY_REGISTER](docs/agentproof-2/VULNERABILITY_REGISTER.md) · [DECISION_LOG](docs/agentproof-2/DECISION_LOG.md) · [ENTERPRISE_ADOPTION_REPORT](docs/agentproof-2/ENTERPRISE_ADOPTION_REPORT.md)
 
 **AgntID:** the adapter has labelled mock tests, and the later hackathon branch records one sanitized
 live 8-scenario matrix with limitations ([evidence and scope](HACKATHON_DAY.md)).

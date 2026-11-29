@@ -45,8 +45,10 @@ export function startDashboardServer(options: {
   ed25519PublicKey?: KeyObject;
   anchor?: Anchor;
   operatorToken?: string;
+  auditorToken?: string;
+  viewerToken?: string;
   benchmarkDir?: string;
-}): Promise<{ server: Server; port: number; url: string; operatorToken: string; control: DashboardControlPlane; close: () => Promise<void> }> {
+}): Promise<{ server: Server; port: number; url: string; operatorToken: string; auditorToken: string; viewerToken: string; control: DashboardControlPlane; close: () => Promise<void> }> {
   const requestedPort = options.port ?? 8787;
   const control = new DashboardControlPlane({
     evidenceFile: options.evidenceFile,
@@ -54,6 +56,8 @@ export function startDashboardServer(options: {
     modeLabel: (options.mode ?? 'LIVE CONTROL PLANE').slice(0, 80),
     ledgerKey: options.ledgerKey,
     operatorToken: options.operatorToken,
+    auditorToken: options.auditorToken,
+    viewerToken: options.viewerToken,
     benchmarkDir: options.benchmarkDir,
   });
 
@@ -89,17 +93,42 @@ export function startDashboardServer(options: {
           const entries = parsed.values.filter((v): v is Entry => v !== null && typeof v === 'object') as Entry[];
           return sendJson(200, summarize(entries, verification, { file: options.evidenceFile.split(/[\\/]/).pop()!, mode: (options.mode ?? 'LIVE CONTROL PLANE').slice(0, 80) }));
         }
+        if (path === '/healthz') {
+          const h = control.healthStatus(options.ed25519PublicKey);
+          return sendJson(h.ok ? 200 : 503, h);
+        }
+        if (path === '/metrics') {
+          return res.writeHead(200, { ...SECURITY_HEADERS, 'Content-Type': 'text/plain; version=0.0.4; charset=utf-8' })
+            .end(control.prometheusMetrics(options.ed25519PublicKey));
+        }
         if (path === '/api/benchmarks/summary') return sendJson(200, control.benchmarkSummaries());
         if (path === '/api/control/posture') {
-          if (!control.verifyAuth(req.headers.authorization)) return sendJson(401, { error: 'Bearer operator token required' });
-          return sendJson(200, control.securityPosture());
+          const role = control.resolveRole(req.headers.authorization);
+          if (!role) return sendJson(401, { error: 'Bearer token required' });
+          return sendJson(200, { role, ...control.securityPosture() });
+        }
+        if (path === '/api/audit/export') {
+          const role = control.resolveRole(req.headers.authorization);
+          if (!role) return sendJson(401, { error: 'Bearer token required' });
+          if (role !== 'auditor' && role !== 'operator') return sendJson(403, { error: 'Auditor or operator role required' });
+          const exp = control.exportAuditNdjson(options.ed25519PublicKey);
+          return res.writeHead(200, {
+            ...SECURITY_HEADERS,
+            'Content-Type': 'application/x-ndjson; charset=utf-8',
+            'X-AgentProof-Ledger-Ok': String(exp.ok),
+            'X-AgentProof-Ledger-Head': exp.head ? `${exp.head.seq}:${exp.head.hash}` : 'empty',
+          }).end(exp.ndjson);
         }
         return res.writeHead(404, SECURITY_HEADERS).end();
       }
 
       if (method === 'POST') {
-        if (!control.verifyAuth(req.headers.authorization)) {
+        const role = control.resolveRole(req.headers.authorization);
+        if (!role) {
           return sendJson(401, { error: 'Bearer operator token required' });
+        }
+        if (role !== 'operator') {
+          return sendJson(403, { error: `Operator role required (current role: ${role})` });
         }
         const body = await readJsonBody(req);
         if (path === '/api/approvals/decide') {
@@ -179,6 +208,8 @@ export function startDashboardServer(options: {
         port: boundPort,
         url: `http://127.0.0.1:${boundPort}/`,
         operatorToken: control.operatorToken,
+        auditorToken: control.auditorToken,
+        viewerToken: control.viewerToken,
         control,
         async close() {
           control.close();

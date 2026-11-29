@@ -37,6 +37,7 @@
   },
   "bin": {
     "agentproof": "./dist/cli.js",
+    "agentproof-setup": "./dist/setup.js",
     "agentproof-proxy": "./dist/mcp-proxy.js",
     "agentproof-bridge": "./dist/runtime-bridge.js",
     "agentproof-dashboard": "./dist/dashboard/server.js",
@@ -57,6 +58,7 @@
     "build": "tsc -p tsconfig.build.json",
     "prepack": "npm run build",
     "start": "node src/cli.ts",
+    "setup": "node src/setup.ts",
     "proxy": "node src/mcp-proxy.ts",
     "bridge": "node src/runtime-bridge.ts",
     "test": "node --test test/*.test.ts",

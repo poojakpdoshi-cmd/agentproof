@@ -1,4 +1,5 @@
 from .adapters import (
+    GuardedToolRegistry,
     guard_tool,
     mcp_proxy_command,
     wrap_crewai_tool,
@@ -19,6 +20,7 @@ __all__ = [
     "AgentProofBlockedError",
     "AgentProofClient",
     "AgentProofRpcError",
+    "GuardedToolRegistry",
     "RecoveryDirective",
     "RuntimeAuthorization",
     "guard_tool",

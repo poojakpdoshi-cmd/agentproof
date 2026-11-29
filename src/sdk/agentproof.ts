@@ -112,14 +112,14 @@ export class AgentProofSDK {
       const ledger = new EvidenceLedger({
         file: options.evidenceFile,
         store,
-        stream: options.ledgerStream,
+        stream: options.ledgerStream ?? (options.tenant ? tenant : undefined),
         ed25519PrivateKey: ledgerKeys.privateKey,
         ed25519PublicKey: ledgerKeys.publicKey,
         verifyExistingSignatures: Boolean(options.ledgerKeyPair),
       });
-      const identityShield = new IdentityShield({ store });
+      const identityShield = new IdentityShield({ store, tenant });
       identityShield.trustIssuer({ issuer: issuerId, kid: 'sdk-jwt-1', publicKey: jwtKeys.publicKey, maxTtlSeconds: 600 });
-      const capabilityShield = new CapabilityShield({ store });
+      const capabilityShield = new CapabilityShield({ store, tenant });
       capabilityShield.trustRoot(issuerId, 'sdk-cap-1', capKeys.publicKey);
       const agents = options.agents && options.agents.length > 0 ? [...options.agents] : ['agent-main'];
       const promoters = options.promoters && options.promoters.length > 0 ? [...options.promoters] : ['security-operator'];
@@ -135,7 +135,7 @@ export class AgentProofSDK {
         issuerId, audience, tenant, session, ledger,
         ed25519PublicKey: ledgerKeys.publicKey,
         identityShield, capabilityShield,
-        sentinel: new McpSentinel({ store }), memory,
+        sentinel: new McpSentinel({ store, tenant }), memory,
         contracts: options.contracts ?? BUILTIN_CONTRACTS,
         jwtIssuer: new TaskCredentialIssuer({ issuer: issuerId, kid: 'sdk-jwt-1', privateKey: jwtKeys.privateKey, maxTtlSeconds: 600 }),
         capIssuer: new CapabilityIssuer({ issuer: issuerId, kid: 'sdk-cap-1', privateKey: capKeys.privateKey }),
