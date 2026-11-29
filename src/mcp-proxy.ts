@@ -1,13 +1,19 @@
 #!/usr/bin/env node
 import { spawn } from 'node:child_process';
+import { createPublicKey } from 'node:crypto';
 import { readFileSync } from 'node:fs';
+import { importSPKI } from 'jose';
 import { toolGate } from './mcp-policy.ts';
 import { parseContractRegistry } from './guard/contracts.ts';
 import { mcpGuard } from './guard/mcp-guard.ts';
+import type { GuardDecision } from './guard/mcp-guard.ts';
 import type { ToolAction } from './guard/firewall.ts';
+import { IdentityShield } from './security/identity-shield.ts';
 import { McpSentinel } from './security/mcp-sentinel.ts';
 import type { McpServerIdentity, McpToolDefinition } from './security/mcp-sentinel.ts';
+import type { MemoryPolicy } from './security/memory-guard.ts';
 import { DockerSandbox, DockerSandboxExecutor } from './security/sandbox.ts';
+import { PersistentStateStore } from './security/state-store.ts';
 import { lines, message, rpcError, send, MAX_FRAME } from './mcp-protocol.ts';
 import type { Id, Message } from './mcp-protocol.ts';
 import { record } from './validation.ts';
@@ -15,15 +21,15 @@ import { record } from './validation.ts';
 async function main(): Promise<void> {
   const args = process.argv.slice(2);
   if (args.length === 1 && args[0] === '--help') {
-    process.stdout.write('Usage: node src/mcp-proxy.ts --policy policy.json -- COMMAND [ARGS...]\n'
-      + '       node src/mcp-proxy.ts --mandate mandate.json [--evidence FILE] [--approvals PORT] [--contracts FILE] [--hardened] [--sentinel] -- COMMAND [ARGS...]\n');
+    process.stdout.write('Usage: node src/mcp-proxy.ts --mandate mandate.json [--state FILE.sqlite] [--evidence FILE] [--approvals PORT] [--contracts FILE] [--hardened] [--sentinel] [--sandbox] [--auto-repair] [--require-identity] [--identity-key FILE] [--require-capability] [--capability-key FILE] [--capability-token FILE] -- COMMAND [ARGS...]\n'
+      + '       node src/mcp-proxy.ts --policy policy.json -- COMMAND [ARGS...]   [deprecated legacy mode]\n');
     return;
   }
   const guardMode = args[0] === '--mandate';
   const separator = args.indexOf('--');
   const options = guardMode ? args.slice(2, separator) : [];
-  const valueFlags = new Set(['--evidence', '--approvals', '--approval-timeout', '--contracts', '--sentinel-pin', '--sandbox-image']);
-  const boolFlags = new Set(['--hardened', '--sentinel', '--sandbox', '--allow-remote-execute']);
+  const valueFlags = new Set(['--evidence', '--state', '--approvals', '--approval-timeout', '--contracts', '--sentinel-pin', '--sandbox-image', '--identity-key', '--capability-key', '--capability-token', '--memory-policy', '--issuer', '--audience']);
+  const boolFlags = new Set(['--hardened', '--sentinel', '--sandbox', '--allow-remote-execute', '--require-identity', '--require-capability', '--auto-repair', '--persist-tool-outputs']);
   const flag = (name: string) => {
     const idx = options.indexOf(name);
     return idx >= 0 ? options[idx + 1] : undefined;
@@ -37,6 +43,7 @@ async function main(): Promise<void> {
     else throw new Error('Invalid arguments');
   }
   const evidence = flag('--evidence');
+  const stateFile = flag('--state');
   const contractsFile = flag('--contracts');
   const approvalPort = flag('--approvals') === undefined ? undefined : Number(flag('--approvals'));
   const approvalTimeout = Number(flag('--approval-timeout') ?? 120) * 1000;
@@ -53,23 +60,67 @@ async function main(): Promise<void> {
   const sandboxImage = flag('--sandbox-image') ?? 'alpine:3.22.2@sha256:4b7ce07002c69e8f3d704a9c5d6fd3053be500b7f1c69fc0d80990c2ad8dd412';
   const effectiveContracts = contracts ?? (await import('./guard/contracts.ts')).BUILTIN_CONTRACTS;
   const sandboxExec = hasFlag('--sandbox') ? new DockerSandboxExecutor(new DockerSandbox({ image: sandboxImage }), effectiveContracts) : undefined;
+  const store = guardMode && stateFile ? PersistentStateStore.open(stateFile) : undefined;
+
+  let identity: IdentityShield | undefined;
+  const idKeyFile = flag('--identity-key');
+  if (idKeyFile) {
+    const idCfg = JSON.parse(readFileSync(idKeyFile, 'utf8')) as { issuer: string; kid: string; pem: string; maxTtlSeconds?: number };
+    identity = new IdentityShield({ store });
+    identity.trustIssuer({
+      issuer: idCfg.issuer,
+      kid: idCfg.kid,
+      publicKey: await importSPKI(idCfg.pem, 'EdDSA'),
+      maxTtlSeconds: idCfg.maxTtlSeconds,
+    });
+  }
+
+  let capabilityRootKey: { issuer: string; kid: string; publicKey: ReturnType<typeof createPublicKey> } | undefined;
+  const capKeyFile = flag('--capability-key');
+  if (capKeyFile) {
+    const capCfg = JSON.parse(readFileSync(capKeyFile, 'utf8')) as { issuer: string; kid: string; pem: string };
+    capabilityRootKey = { issuer: capCfg.issuer, kid: capCfg.kid, publicKey: createPublicKey(capCfg.pem) };
+  }
+  const capTokenFile = flag('--capability-token');
+  const defaultCapabilityToken = capTokenFile ? readFileSync(capTokenFile, 'utf8').trim() : undefined;
+  const memPolicyFile = flag('--memory-policy');
+  const memoryPolicies = memPolicyFile ? (JSON.parse(readFileSync(memPolicyFile, 'utf8')) as MemoryPolicy[]) : undefined;
+
   let sentinel: { instance: McpSentinel; server: McpServerIdentity; approvedBy: string; autoApproveCleanFirstList: boolean } | undefined;
   if (sentinelPinFile) {
     const pinData = JSON.parse(readFileSync(sentinelPinFile, 'utf8')) as { server: McpServerIdentity; tools: McpToolDefinition[]; approvedBy?: string };
-    const inst = new McpSentinel();
+    const inst = new McpSentinel({ store });
     const approver = pinData.approvedBy ?? 'proxy-operator';
-    inst.approve(pinData.server, pinData.tools, approver);
+    if (inst.status(pinData.server.id) === 'untrusted') {
+      inst.approve(pinData.server, pinData.tools, approver);
+    }
     sentinel = { instance: inst, server: pinData.server, approvedBy: approver, autoApproveCleanFirstList: false };
   } else if (hasFlag('--sentinel')) {
     sentinel = {
-      instance: new McpSentinel(),
+      instance: new McpSentinel({ store }),
       server: { id: 'mcp-upstream', transport: 'stdio' as const, endpoint: command },
       approvedBy: 'proxy-operator',
       autoApproveCleanFirstList: true,
     };
   }
-  const guard = guardMode ? mcpGuard(config, { evidence, contracts, hardened: hasFlag('--hardened'), sentinel }) : undefined;
-  const gate = guard ? guard.gate : toolGate(config);
+  const guard = guardMode ? mcpGuard(config, {
+    evidence,
+    store,
+    contracts,
+    hardened: hasFlag('--hardened'),
+    autoRepairSecrets: hasFlag('--auto-repair'),
+    persistToolOutputs: hasFlag('--persist-tool-outputs'),
+    identity,
+    requireIdentity: hasFlag('--require-identity'),
+    issuer: flag('--issuer'),
+    audience: flag('--audience'),
+    capabilityRootKey,
+    requireCapability: hasFlag('--require-capability'),
+    defaultCapabilityToken,
+    memoryPolicies,
+    sentinel,
+  }) : undefined;
+  const gate = guard ? guard.gateAsync : toolGate(config);
   const approvals = guard && approvalPort !== undefined ? guard.approvalServer(approvalPort) : undefined;
   if (approvals) process.stderr.write(JSON.stringify({ approvals: `http://127.0.0.1:${approvalPort}`, token: approvals.token }) + '\n');
   let heldCalls = 0;
@@ -138,7 +189,7 @@ async function main(): Promise<void> {
         await error(-32000, 'Initialization required'); continue;
       }
       if (value.method === 'tools/call') {
-        const forwardAuthorizedToolCall = async (req: Message, resolved: ReturnType<typeof gate> & { actionId?: string; action?: ToolAction }) => {
+        const forwardAuthorizedToolCall = async (req: Message, resolved: GuardDecision & { actionId?: string; action?: ToolAction }) => {
           if (guard && effectiveContracts[resolved.tool]?.effect === 'execute') {
             if (sandboxExec) {
               try {
@@ -163,7 +214,7 @@ async function main(): Promise<void> {
           clientPending.set(req.id!, { method: 'tools/call', actionId: resolved.actionId, action: resolved.action });
           await send(child.stdin, req);
         };
-        const decision: ReturnType<typeof gate> & { actionId?: string; action?: ToolAction } = gate(value.params);
+        const decision: GuardDecision = await gate(value.params);
         audit(decision.tool, decision.allowed ? 'allow' : 'deny', decision.reason);
         if (!decision.allowed && approvals && guard && decision.reason.startsWith('approval-required')) {
           // Hold the call (without blocking other traffic) until a human decides or it times out.
@@ -180,8 +231,11 @@ async function main(): Promise<void> {
           continue;
         }
         if (!decision.allowed) {
+          const text = decision.directive
+            ? `AgentProof denied: ${decision.reason} | directive: ${JSON.stringify(decision.directive)}`
+            : `AgentProof denied: ${decision.reason}`;
           await send(process.stdout, { jsonrpc: '2.0', id: value.id,
-            result: { isError: true, content: [{ type: 'text', text: 'AgentProof denied: ' + decision.reason }] } });
+            result: { isError: true, content: [{ type: 'text', text }] } });
           continue;
         }
         await forwardAuthorizedToolCall(value, decision);
@@ -264,6 +318,9 @@ async function main(): Promise<void> {
   } finally {
     await closed;
     if (shutdown) clearTimeout(shutdown);
+    approvals?.close();
+    guard?.close();
+    store?.close();
   }
   if (failed) throw new Error('Proxy session failed');
 }

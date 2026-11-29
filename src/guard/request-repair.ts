@@ -79,13 +79,20 @@ export function repairOrAdviseRequest(options: {
   const parsed = parseAction(options.action, contracts);
   const firstReason = options.verdict.reasons[0] ?? 'BLOCKED';
   if ('error' in parsed) {
+    const suggestedTargets = parsed.error === 'INVALID_RESOURCE' && typeof options.action?.tool === 'string'
+      ? extractAuthorizedTargets(options.mandate, options.action.tool)
+      : [];
     return {
       repaired: false,
       directive: {
-        recoverable: false,
+        recoverable: parsed.error === 'INVALID_RESOURCE' && suggestedTargets.length > 0,
         reasonCode: firstReason,
-        suggestedTargets: [],
-        guidance: `Action schema invalid (${parsed.error}). Propose a valid call matching registered contracts.`,
+        suggestedTargets,
+        guidance: parsed.error === 'INVALID_RESOURCE'
+          ? (suggestedTargets.length > 0
+            ? `Invalid or disallowed resource format (e.g., avoid leading '/'). Retry with an authorized relative resource from suggestedTargets: ${suggestedTargets.join(', ')}.`
+            : 'Invalid or disallowed resource format. Use a clean workspace-relative resource matching registered contracts.')
+          : `Action schema invalid (${parsed.error}). Propose a valid call matching registered contracts.`,
       },
     };
   }

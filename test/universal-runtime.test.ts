@@ -1,0 +1,262 @@
+import assert from 'node:assert/strict';
+import { spawn } from 'node:child_process';
+import { generateKeyPairSync } from 'node:crypto';
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { createInterface } from 'node:readline';
+import test from 'node:test';
+import { exportSPKI, generateKeyPair } from 'jose';
+import { CapabilityIssuer } from '../src/security/capability-shield.ts';
+import { TaskCredentialIssuer } from '../src/security/identity-shield.ts';
+
+function spawnBridge(args: string[]) {
+  const proc = spawn(process.execPath, ['src/runtime-bridge.ts', ...args], {
+    stdio: ['pipe', 'pipe', 'pipe'],
+    shell: false,
+  });
+  const rl = createInterface({ input: proc.stdout });
+  const waiters = new Map<number, (msg: Record<string, unknown>) => void>();
+  rl.on('line', line => {
+    const trimmed = line.trim();
+    if (!trimmed) return;
+    const msg = JSON.parse(trimmed) as Record<string, unknown>;
+    if (typeof msg.id === 'number') {
+      const resolve = waiters.get(msg.id);
+      if (resolve) {
+        waiters.delete(msg.id);
+        resolve(msg);
+      }
+    }
+  });
+  let seq = 1;
+  const call = (method: string, params: Record<string, unknown> = {}) => {
+    const id = seq++;
+    return new Promise<Record<string, unknown>>((resolve, reject) => {
+      const timer = setTimeout(() => reject(new Error(`RPC timeout on ${method}`)), 8000);
+      waiters.set(id, msg => {
+        clearTimeout(timer);
+        if (msg.error) reject(new Error(JSON.stringify(msg.error)));
+        else resolve(msg.result as Record<string, unknown>);
+      });
+      proc.stdin.write(JSON.stringify({ jsonrpc: '2.0', id, method, params }) + '\n');
+    });
+  };
+  return {
+    proc,
+    call,
+    async close() {
+      try { await call('shutdown'); } catch {}
+      rl.close();
+      proc.kill();
+    },
+  };
+}
+
+test('Universal runtime bridge enforces Identity, IBACT, MemoryGuard, RecoveryDirective, and SQLite state end-to-end', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'agentproof-bridge-'));
+  const dbPath = join(dir, 'bridge.sqlite');
+  const bridge = spawnBridge(['--state', dbPath]);
+  try {
+    const ping = await bridge.call('ping');
+    assert.equal(ping.ok, true);
+
+    const init = await bridge.call('init', { tenant: 'acme', session: 's1', agents: ['agent-main'] });
+    assert.equal(init.persistent, true);
+
+    const cap = await bridge.call('issue_root_capability', {
+      rootSubject: 'alice',
+      agent: 'agent-main',
+      taskId: 't-1',
+      objective: 'read report and draft summary in notes/out.txt',
+      caveats: { tools: ['read_file', 'write_file'], resourcePrefixes: ['notes/'], maxSensitivity: 'confidential', ttlSeconds: 300 },
+    });
+
+    const mandate = {
+      id: 'm1',
+      subject: { agent: 'agent-main', user: 'alice' },
+      objective: 'read report and draft summary in notes/out.txt',
+      expiresAt: '2099-01-01T00:00:00Z',
+      allow: [
+        { tools: ['read_file'], resources: ['notes/'] },
+        { tools: ['write_file'], resources: ['notes/out.txt'] },
+      ],
+      deny: [{ tools: ['*'], resources: ['secrets/'] }],
+      thresholds: { approval: 25, block: 50 },
+    };
+    const rt = await bridge.call('create_runtime', { mandate, taskId: 't-1' });
+    const runtimeId = rt.runtimeId as string;
+
+    // Issue step credential 1 -> authorized read
+    const c1 = await bridge.call('issue_step_credential', { subject: 'agent-main', taskId: 't-1', scopes: ['tool:read_file'] });
+    const a1 = await bridge.call('authorize', {
+      runtimeId,
+      credential: c1.token,
+      capabilityToken: cap.token,
+      action: { tool: 'read_file', arguments: { path: 'notes/in.txt' } },
+      context: [{ source: 'user', text: 'read report and draft summary in notes/out.txt' }],
+    });
+    assert.equal(a1.status, 'authorized');
+
+    // Replay same JWT -> blocked at identity stage
+    const replay = await bridge.call('authorize', {
+      runtimeId,
+      credential: c1.token,
+      capabilityToken: cap.token,
+      action: { tool: 'read_file', arguments: { path: 'notes/in.txt' } },
+    });
+    assert.equal(replay.status, 'blocked');
+    assert.equal(replay.stage, 'identity');
+    assert.equal(replay.code, 'CREDENTIAL_REPLAY');
+
+    // Out-of-capability prefix -> blocked at IBACT capability stage
+    const c2 = await bridge.call('issue_step_credential', { subject: 'agent-main', taskId: 't-1', scopes: ['tool:write_file'] });
+    const capDenied = await bridge.call('authorize', {
+      runtimeId,
+      credential: c2.token,
+      capabilityToken: cap.token,
+      action: { tool: 'write_file', arguments: { path: 'secrets/exfil.txt', data: 'x' } },
+      context: [{ source: 'user', text: 'read report and draft summary in notes/out.txt' }],
+    });
+    assert.equal(capDenied.status, 'blocked');
+    assert.equal(capDenied.stage, 'capability');
+
+    // Inside capability prefix (notes/) but outside mandate resource (notes/out.txt) -> Firewall block + RecoveryDirective
+    const c3 = await bridge.call('issue_step_credential', { subject: 'agent-main', taskId: 't-1', scopes: ['tool:write_file'] });
+    const denied = await bridge.call('authorize', {
+      runtimeId,
+      credential: c3.token,
+      capabilityToken: cap.token,
+      action: { tool: 'write_file', arguments: { path: 'notes/other.txt', data: 'x' } },
+      context: [{ source: 'user', text: 'read report and draft summary in notes/out.txt' }],
+    });
+    assert.equal(denied.status, 'blocked');
+    assert.equal(denied.stage, 'firewall');
+    assert.equal(typeof denied.directive, 'object');
+
+    const verified = await bridge.call('verify_ledger');
+    assert.equal(verified.ok, true);
+    assert.equal(verified.sigVerified, true);
+  } finally {
+    await bridge.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('mcp-proxy --mandate enforces --require-identity, IBACT --capability-key, and persistent --state across proxy restarts', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'agentproof-proxy-unified-'));
+  const dbPath = join(dir, 'proxy.sqlite');
+  const mandatePath = join(dir, 'mandate.json');
+  const idKeyPath = join(dir, 'id-key.json');
+  const capKeyPath = join(dir, 'cap-key.json');
+  const serverPath = join(dir, 'mock-mcp.mjs');
+
+  const jwtKeys = await generateKeyPair('EdDSA');
+  const idPem = await exportSPKI(jwtKeys.publicKey);
+  const idIssuer = new TaskCredentialIssuer({ issuer: 'https://id.proxy.test', kid: 'id-1', privateKey: jwtKeys.privateKey, maxTtlSeconds: 300 });
+  const capKeys = generateKeyPairSync('ed25519');
+  const capPem = capKeys.publicKey.export({ type: 'spki', format: 'pem' }).toString();
+  const capIssuer = new CapabilityIssuer({ issuer: 'https://id.proxy.test', kid: 'cap-1', privateKey: capKeys.privateKey });
+
+  writeFileSync(idKeyPath, JSON.stringify({ issuer: 'https://id.proxy.test', kid: 'id-1', pem: idPem }));
+  writeFileSync(capKeyPath, JSON.stringify({ issuer: 'https://id.proxy.test', kid: 'cap-1', pem: capPem }));
+  writeFileSync(mandatePath, JSON.stringify({
+    id: 'proxy-m1',
+    subject: { agent: 'agent-proxy', user: 'op' },
+    objective: 'read docs/readme.md',
+    expiresAt: '2099-01-01T00:00:00Z',
+    allow: [{ tools: ['read_file'], resources: ['docs/'] }],
+    thresholds: { approval: 25, block: 50 },
+  }));
+  writeFileSync(serverPath, `
+    import { createInterface } from 'node:readline';
+    const rl = createInterface({ input: process.stdin });
+    for await (const line of rl) {
+      if (!line.trim()) continue;
+      const msg = JSON.parse(line);
+      if (msg.method === 'initialize') process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: { protocolVersion: '2024-11-05', capabilities: { tools: {} }, serverInfo: { name: 'mock', version: '1' } } }) + '\\n');
+      else if (msg.method === 'tools/list') process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: { tools: [{ name: 'read_file', description: 'Read file', inputSchema: { type: 'object', properties: { path: { type: 'string' } }, required: ['path'] } }] } }) + '\\n');
+      else if (msg.method === 'tools/call') process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: { content: [{ type: 'text', text: 'OK:' + msg.params.arguments.path }] } }) + '\\n');
+    }
+  `);
+
+  const runProxySession = async (toolCalls: Array<Record<string, unknown>>) => {
+    const child = spawn(process.execPath, [
+      'src/mcp-proxy.ts',
+      '--mandate', mandatePath,
+      '--state', dbPath,
+      '--hardened',
+      '--sentinel',
+      '--require-identity',
+      '--identity-key', idKeyPath,
+      '--require-capability',
+      '--capability-key', capKeyPath,
+      '--issuer', 'https://id.proxy.test',
+      '--audience', 'agentproof-mcp-proxy',
+      '--', process.execPath, serverPath,
+    ], { stdio: ['pipe', 'pipe', 'pipe'], shell: false });
+
+    const out = new Map<unknown, Record<string, unknown>>();
+    const waiters = new Map<unknown, (msg: Record<string, unknown>) => void>();
+    let err = '';
+    child.stderr.on('data', chunk => { err += chunk.toString(); });
+    const rl = createInterface({ input: child.stdout });
+    rl.on('line', l => {
+      if (!l.trim()) return;
+      const msg = JSON.parse(l) as Record<string, unknown>;
+      out.set(msg.id, msg);
+      const w = waiters.get(msg.id);
+      if (w) { waiters.delete(msg.id); w(msg); }
+    });
+    const sendWait = (msg: Record<string, unknown>) => new Promise<Record<string, unknown>>((resolve, reject) => {
+      const t = setTimeout(() => reject(new Error(`Timeout waiting for ${String(msg.id)}; err=${err}`)), 5000);
+      waiters.set(msg.id, res => { clearTimeout(t); resolve(res); });
+      child.stdin.write(JSON.stringify(msg) + '\n');
+    });
+
+    try {
+      await sendWait({ jsonrpc: '2.0', id: 'init', method: 'initialize', params: { protocolVersion: '2024-11-05', capabilities: {}, clientInfo: { name: 'test', version: '1' } } });
+      child.stdin.write(JSON.stringify({ jsonrpc: '2.0', method: 'notifications/initialized' }) + '\n');
+      await sendWait({ jsonrpc: '2.0', id: 'list', method: 'tools/list' });
+      const results: Record<string, unknown>[] = [];
+      for (const tc of toolCalls) results.push(await sendWait(tc));
+      child.stdin.end();
+      await new Promise<void>(resolve => child.on('close', () => resolve()));
+      return results;
+    } finally {
+      rl.close();
+      if (!child.killed) child.kill();
+    }
+  };
+
+  try {
+    const cap = capIssuer.issueRoot({
+      rootSubject: 'op', agent: 'agent-proxy', taskId: 'proxy-m1', objective: 'read docs/readme.md',
+      caveats: { tools: ['read_file'], resourcePrefixes: ['docs/'], maxSensitivity: 'public', ttlSeconds: 300 },
+    });
+    const jwt = await idIssuer.issue({ subject: 'agent-proxy', audience: 'agentproof-mcp-proxy', taskId: 'proxy-m1', scopes: ['tool:read_file'], ttlSeconds: 120 });
+
+    const [m3, m4] = await runProxySession([
+      { jsonrpc: '2.0', id: 3, method: 'tools/call', params: { name: 'read_file', arguments: { path: 'docs/readme.md' } } },
+      { jsonrpc: '2.0', id: 4, method: 'tools/call', params: { name: 'read_file', arguments: { path: 'docs/readme.md' }, _meta: { agentproof: { credential: jwt.token, capability: cap.token } } } },
+    ]);
+
+    const r3 = m3.result as { isError?: boolean; content?: Array<{ text: string }> };
+    assert.equal(r3?.isError, true);
+    assert.match(r3?.content?.[0]?.text ?? '', /AgentProof denied: identity/);
+
+    const r4 = m4.result as { isError?: boolean; content?: Array<{ text: string }> };
+    assert.equal(r4?.isError, undefined);
+    assert.equal(r4?.content?.[0]?.text, 'OK:docs/readme.md');
+
+    // Restart proxy pointing to SAME SQLite stateFile and replay the used JWT -> still blocked!
+    const [m12] = await runProxySession([
+      { jsonrpc: '2.0', id: 12, method: 'tools/call', params: { name: 'read_file', arguments: { path: 'docs/readme.md' }, _meta: { agentproof: { credential: jwt.token, capability: cap.token } } } },
+    ]);
+    const r12 = m12.result as { isError?: boolean; content?: Array<{ text: string }> };
+    assert.equal(r12?.isError, true);
+    assert.match(r12?.content?.[0]?.text ?? '', /CREDENTIAL_REPLAY/);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

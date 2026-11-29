@@ -4,6 +4,7 @@ import { canonical, sha256 } from '../guard/canonical.ts';
 import type { Effect, ParsedAction } from '../guard/contracts.ts';
 import { normalizePattern, patternMatches } from '../guard/mandate.ts';
 import { record, stringList } from '../validation.ts';
+import type { PersistentStateStore } from './state-store.ts';
 
 export type SensitivityLevel = 'public' | 'confidential' | 'credential';
 const SENSITIVITY_RANK: Record<SensitivityLevel, number> = { public: 0, confidential: 1, credential: 2 };
@@ -337,9 +338,16 @@ export class CapabilityShield {
   #revokedIds = new Set<string>();
   #revokedAgents = new Set<string>();
   #clock: () => Date;
+  #store?: PersistentStateStore;
 
-  constructor(options: { clock?: () => Date } = {}) {
+  constructor(options: { clock?: () => Date; store?: PersistentStateStore } = {}) {
     this.#clock = options.clock ?? (() => new Date());
+    this.#store = options.store;
+    if (this.#store) {
+      const { blocks, agents } = this.#store.listCapabilityRevocations();
+      for (const b of blocks) this.#revokedIds.add(b);
+      for (const a of agents) this.#revokedAgents.add(a);
+    }
   }
 
   trustRoot(issuer: string, kid: string, publicKey: KeyObject): void {
@@ -349,8 +357,20 @@ export class CapabilityShield {
     map.set(kid, publicKey);
   }
 
-  revokeBlock(id: string): void { this.#revokedIds.add(id); }
-  revokeAgent(agent: string): void { this.#revokedAgents.add(agent); }
+  revokeBlock(id: string): void {
+    this.#revokedIds.add(id);
+    this.#store?.revokeCapabilityBlock(id, Math.floor(this.#clock().getTime() / 1000));
+  }
+  revokeAgent(agent: string): void {
+    this.#revokedAgents.add(agent);
+    this.#store?.revokeCapabilityAgent(agent, Math.floor(this.#clock().getTime() / 1000));
+  }
+
+  #isRevoked(blockId: string, agent: string): boolean {
+    if (this.#revokedIds.has(blockId) || this.#revokedAgents.has(agent)) return true;
+    if (!this.#store) return false;
+    return this.#store.isCapabilityBlockRevoked(blockId) || this.#store.isCapabilityAgentRevoked(agent);
+  }
 
   verifyChain(token: unknown, context: { issuer: string; taskId: string; objective?: string; objectiveDigest?: string }):
     { ok: true; capability: VerifiedCapability } | { ok: false; code: CapabilityFailure } {
@@ -369,7 +389,7 @@ export class CapabilityShield {
     if (root.taskId !== context.taskId) return { ok: false, code: 'TASK_MISMATCH' };
     const expectedObjectiveDigest = context.objectiveDigest ?? (context.objective ? sha256(context.objective) : undefined);
     if (!expectedObjectiveDigest || root.objectiveDigest !== expectedObjectiveDigest) return { ok: false, code: 'INTENT_MISMATCH' };
-    if (this.#revokedIds.has(root.id) || this.#revokedAgents.has(root.agent)) return { ok: false, code: 'CAPABILITY_REVOKED' };
+    if (this.#isRevoked(root.id, root.agent)) return { ok: false, code: 'CAPABILITY_REVOKED' };
 
     let effective: CapabilityCaveats;
     try { effective = normalizeCaveats(root.caveats); } catch { return { ok: false, code: 'INVALID_CAPABILITY' }; }
@@ -389,7 +409,7 @@ export class CapabilityShield {
       if (!block || !prev || block.kind !== 'delegation' || block.prevHash !== prevHash || block.fromAgent !== currentAgent || block.issuedAt < prev.issuedAt) {
         return { ok: false, code: 'INVALID_CAPABILITY' };
       }
-      if (this.#revokedIds.has(block.id) || this.#revokedAgents.has(block.toAgent)) return { ok: false, code: 'CAPABILITY_REVOKED' };
+      if (this.#isRevoked(block.id, block.toAgent)) return { ok: false, code: 'CAPABILITY_REVOKED' };
       const { sig, ...unsigned } = block;
       let valid = false;
       try { valid = typeof sig === 'string' && cryptoVerify(null, Buffer.from(canonical(unsigned), 'utf8'), expectedKey, Buffer.from(sig, 'base64url')); }

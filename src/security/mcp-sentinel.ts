@@ -2,6 +2,7 @@ import { canonical, digest } from '../guard/canonical.ts';
 import { detectInjection } from '../guard/injection.ts';
 import { record } from '../validation.ts';
 import { types } from 'node:util';
+import type { PersistentStateStore } from './state-store.ts';
 
 export type McpServerIdentity = Readonly<{
   id: string;
@@ -33,7 +34,7 @@ export type SentinelDecision = Readonly<{
   findings?: readonly ToolPoisoningFinding[];
 }>;
 
-type Pin = {
+export type McpPin = {
   identity: McpServerIdentity;
   tools: McpToolDefinition[];
   digest: string;
@@ -148,7 +149,23 @@ export function scanToolDefinitions(tools: readonly McpToolDefinition[], otherPi
 
 /** Explicit operator trust plus exact integrity pins, poisoning scan, and shadowing checks for MCP tools. */
 export class McpSentinel {
-  #pins = new Map<string, Pin>();
+  #pins = new Map<string, McpPin>();
+  #store?: PersistentStateStore;
+
+  constructor(options: { store?: PersistentStateStore } = {}) {
+    this.#store = options.store;
+    if (this.#store) {
+      for (const pin of this.#store.loadMcpPins()) {
+        this.#pins.set(pin.identity.id, {
+          identity: normalizeIdentity(pin.identity),
+          tools: normalizeTools(pin.tools),
+          digest: pin.digest,
+          approvedBy: pin.approvedBy,
+          ...(pin.quarantined ? { quarantined: Object.freeze(pin.quarantined) } : {}),
+        });
+      }
+    }
+  }
 
   #otherTools(excludeServerId: string): Map<string, string> {
     const map = new Map<string, string>();
@@ -175,7 +192,9 @@ export class McpSentinel {
       throw new Error(`${code}: ${findings[0].tool} (${findings[0].detail})`);
     }
     const pinDigest = digest({ identity, tools });
-    this.#pins.set(identity.id, { identity, tools, digest: pinDigest, approvedBy });
+    const pin: McpPin = { identity, tools, digest: pinDigest, approvedBy };
+    this.#pins.set(identity.id, pin);
+    this.#store?.saveMcpPin(identity.id, pin);
     return pinDigest;
   }
 
@@ -190,7 +209,10 @@ export class McpSentinel {
       const code = findings.some(f => f.code === 'TOOL_SHADOWING') ? 'TOOL_SHADOWING_DETECTED' as const : 'TOOL_POISONING_DETECTED' as const;
       const decision = Object.freeze({ allowed: false, code, observedDigest: digest({ identity, tools }), findings: Object.freeze(findings) });
       const existing = this.#pins.get(identity.id);
-      if (existing) existing.quarantined = decision;
+      if (existing) {
+        existing.quarantined = decision;
+        this.#store?.saveMcpPin(identity.id, existing);
+      }
       return decision;
     }
     const pin = this.#pins.get(identity.id);
@@ -201,12 +223,14 @@ export class McpSentinel {
       const decision = Object.freeze({ allowed: false, code: 'SERVER_IDENTITY_CHANGED' as const,
         approvedDigest: pin.digest, observedDigest });
       pin.quarantined = decision;
+      this.#store?.saveMcpPin(identity.id, pin);
       return decision;
     }
     if (observedDigest !== pin.digest) {
       const decision = Object.freeze({ allowed: false, code: 'TOOL_DEFINITIONS_CHANGED' as const,
         approvedDigest: pin.digest, observedDigest, changes: changes(pin.tools, tools) });
       pin.quarantined = decision;
+      this.#store?.saveMcpPin(identity.id, pin);
       return decision;
     }
     return Object.freeze({ allowed: true, code: 'TRUSTED', approvedDigest: pin.digest, observedDigest });

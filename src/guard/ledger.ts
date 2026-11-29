@@ -3,6 +3,7 @@ import { sign as cryptoSign, verify as cryptoVerify } from 'node:crypto';
 import type { KeyObject } from 'node:crypto';
 import { canonical, hmac, safeEqual, sha256 } from './canonical.ts';
 import { redactValue } from './redact.ts';
+import type { PersistentStateStore } from '../security/state-store.ts';
 
 // Hash-chained, append-only evidence. Each entry commits to its predecessor's hash, so any
 // in-place edit, reorder, insertion or middle deletion is detectable. Without an HMAC key
@@ -22,20 +23,43 @@ export class EvidenceLedger {
   #key?: Buffer;
   #ed25519PrivateKey?: KeyObject;
   #file?: string;
+  #store?: PersistentStateStore;
+  #stream: string;
   #clock: () => Date;
 
-  constructor(options: { key?: Buffer; ed25519PrivateKey?: KeyObject; ed25519PublicKey?: KeyObject; file?: string; clock?: () => Date } = {}) {
+  constructor(options: {
+    key?: Buffer;
+    ed25519PrivateKey?: KeyObject;
+    ed25519PublicKey?: KeyObject;
+    file?: string;
+    store?: PersistentStateStore;
+    stream?: string;
+    verifyExistingSignatures?: boolean;
+    clock?: () => Date;
+  } = {}) {
     this.#key = options.key;
     this.#ed25519PrivateKey = options.ed25519PrivateKey;
     this.#file = options.file;
+    this.#store = options.store;
+    this.#stream = options.stream ?? 'default';
     this.#clock = options.clock ?? (() => new Date());
+    const verifySigKey = options.verifyExistingSignatures === false ? undefined : options.ed25519PublicKey;
     if (this.#file && existsSync(this.#file)) {
       // Refuse to extend a chain that does not verify: appending would launder tampering.
       const existing = parseJsonl(readFileSync(this.#file, 'utf8'));
-      if (existing.errors.length > 0 || (existing.values.length > 0 && !verifyLedger(existing.values, { key: this.#key, ed25519PublicKey: options.ed25519PublicKey }).ok)) {
+      if (existing.errors.length > 0 || (existing.values.length > 0 && !verifyLedger(existing.values, { key: this.#key, ed25519PublicKey: verifySigKey }).ok)) {
         throw new Error('Existing evidence file failed verification');
       }
       this.#entries = existing.values as Entry[];
+    } else if (this.#store) {
+      const lines = this.#store.loadLedgerLines(this.#stream);
+      if (lines.length > 0) {
+        const existing = parseJsonl(lines.join('\n'));
+        if (existing.errors.length > 0 || !verifyLedger(existing.values, { key: this.#key, ed25519PublicKey: verifySigKey }).ok) {
+          throw new Error('Existing SQLite evidence ledger failed verification');
+        }
+        this.#entries = existing.values as Entry[];
+      }
     }
   }
 
@@ -46,7 +70,9 @@ export class EvidenceLedger {
     entry.hash = sha256(body(entry));
     if (this.#key) entry.mac = hmac(this.#key, entry.hash);
     if (this.#ed25519PrivateKey) entry.sig = cryptoSign(null, Buffer.from(entry.hash, 'utf8'), this.#ed25519PrivateKey).toString('base64url');
-    if (this.#file) appendFileSync(this.#file, JSON.stringify(entry) + '\n');
+    const serialized = JSON.stringify(entry);
+    if (this.#store) this.#store.appendLedgerLine(this.#stream, entry.seq, serialized);
+    if (this.#file) appendFileSync(this.#file, serialized + '\n');
     this.#entries.push(Object.freeze(entry) as Entry);
     return entry;
   }

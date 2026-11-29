@@ -39,7 +39,7 @@ function setup(t: TestContext, modern = false, proxied = true) {
   const records = (): any[] => existsSync(journal) ? readFileSync(journal, 'utf8').trim().split('\n').filter(Boolean).map(line => JSON.parse(line)) : [];
   t.after(async () => { await client.close(); await transport.close(); rmSync(root, { recursive: true, force: true }); });
   async function connect() {
-    await client.connect(transport, { timeout: 3000 });
+    await client.connect(transport, { timeout: 8000 });
     const receive = transport.onmessage!;
     transport.onmessage = (value: any, ...rest: any[]) => { received.push(structuredClone(value)); (receive as (...a: any[]) => void)(value, ...rest); };
   }

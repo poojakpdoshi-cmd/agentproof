@@ -3,6 +3,7 @@ import { canonical, sha256 } from '../guard/canonical.ts';
 import { detectInjection } from '../guard/injection.ts';
 import { secretTypes } from '../guard/redact.ts';
 import { record, stringList } from '../validation.ts';
+import type { PersistentStateStore } from './state-store.ts';
 
 export type MemorySourceKind = 'operator' | 'user' | 'agent' | 'tool' | 'web' | 'file';
 export type MemoryStatus = 'quarantined' | 'active';
@@ -107,14 +108,34 @@ export class MemoryGuard {
   #partitionLogs = new Map<string, MemoryVersion[]>();
   #clock: () => Date;
   #ids: () => string;
+  #store?: PersistentStateStore;
 
-  constructor(options: { policies: readonly MemoryPolicy[]; clock?: () => Date; ids?: () => string }) {
+  constructor(options: { policies: readonly MemoryPolicy[]; clock?: () => Date; ids?: () => string; store?: PersistentStateStore }) {
     this.#clock = options.clock ?? (() => new Date());
     this.#ids = options.ids ?? (() => 'mem_' + randomUUID());
+    this.#store = options.store;
+    if (this.#store) {
+      for (const persistedPolicy of this.#store.loadMemoryPolicies()) {
+        this.#policies.set(persistedPolicy.id, parsePolicy(persistedPolicy));
+      }
+    }
+    const seen = new Set<string>();
     for (const input of options.policies) {
       const policy = parsePolicy(input);
-      if (this.#policies.has(policy.id)) throw new Error('Duplicate memory policy');
+      if (seen.has(policy.id)) throw new Error('Duplicate memory policy');
+      seen.add(policy.id);
       this.#policies.set(policy.id, policy);
+      this.#store?.saveMemoryPolicy(policy);
+    }
+    if (this.#store) {
+      const state = this.#store.loadMemoryState();
+      this.#partitionHead = state.heads;
+      this.#entries = state.entries;
+      this.#partitionLogs = state.logs;
+      const prefixes = new Set([...this.#partitionHead.keys(), ...this.#partitionLogs.keys()]);
+      for (const prefix of prefixes) {
+        if (!this.#verifyPartition(prefix).ok) throw new Error('MEMORY_STATE_CORRUPT');
+      }
     }
   }
 
@@ -133,6 +154,7 @@ export class MemoryGuard {
     const prevDigest = this.#partitionHead.get(partition) ?? MEMORY_GENESIS;
     const entryDigest = sha256(canonical({ ...base, prevDigest }));
     const sealed = Object.freeze({ ...base, prevDigest, entryDigest });
+    this.#store?.appendMemoryVersion(partition, sealed);
     this.#partitionHead.set(partition, entryDigest);
     const log = this.#partitionLogs.get(partition);
     if (log) log.push(sealed);
@@ -230,9 +252,7 @@ export class MemoryGuard {
     return Object.freeze([...history]);
   }
 
-  verifyIntegrity(context: MemoryContext): { ok: boolean; versions: number; head: string } {
-    this.#authorize(context, 'readers');
-    const prefix = this.#partition(context);
+  #verifyPartition(prefix: string): { ok: boolean; versions: number; head: string } {
     const log = this.#partitionLogs.get(prefix) ?? [];
     const entryCount = [...this.#entries.entries()].filter(([k]) => k.startsWith(prefix)).reduce((n, [, h]) => n + h.length, 0);
     let expectedPrev = MEMORY_GENESIS;
@@ -248,5 +268,10 @@ export class MemoryGuard {
     const head = this.#partitionHead.get(prefix) ?? MEMORY_GENESIS;
     if (expectedPrev !== head) ok = false;
     return { ok, versions: log.length, head };
+  }
+
+  verifyIntegrity(context: MemoryContext): { ok: boolean; versions: number; head: string } {
+    this.#authorize(context, 'readers');
+    return this.#verifyPartition(this.#partition(context));
   }
 }

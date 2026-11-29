@@ -1,7 +1,9 @@
-// Renders dashboard state with DOM APIs and textContent only (no HTML injection from evidence).
+// Renders dashboard and enterprise control-plane workflows with DOM APIs & textContent only (XSS-immune).
 (function () {
   'use strict';
   let selected = null;
+  let operatorToken = '';
+  let activeTab = 'overview';
   const $ = id => document.getElementById(id);
   const el = (tag, attrs, ...children) => {
     const node = document.createElement(tag);
@@ -13,6 +15,28 @@
   };
   const chip = d => el('span', { class: 'chip ' + d }, d === 'REQUIRE_APPROVAL' ? 'APPROVAL' : d);
   const time = ts => (ts || '').replace('T', ' ').replace(/\.\d+Z$/, 'Z');
+  const kv = (k, v, mono) => [el('dt', {}, k), el('dd', mono ? { class: 'mono' } : {}, v)];
+
+  function switchTab(name) {
+    activeTab = name;
+    for (const btn of document.querySelectorAll('#navtabs .tab')) {
+      btn.classList.toggle('active', btn.getAttribute('data-tab') === name);
+    }
+    for (const panelName of ['overview', 'governance', 'memory', 'lab', 'benchmarks']) {
+      const panel = $('tab-' + panelName);
+      if (panel) panel.hidden = panelName !== name;
+    }
+    if (name === 'benchmarks') loadBenchmarks();
+    if ((name === 'governance' || name === 'memory') && operatorToken) refreshControlPosture();
+  }
+
+  async function apiFetch(url, options) {
+    const headers = Object.assign({}, (options && options.headers) || {});
+    if (operatorToken) headers['Authorization'] = 'Bearer ' + operatorToken;
+    const res = await fetch(url, Object.assign({}, options, { headers }));
+    const data = await res.json().catch(() => ({}));
+    return { ok: res.ok, status: res.status, data };
+  }
 
   function render(state) {
     const t = state.totals, i = state.integrity;
@@ -30,11 +54,9 @@
       const fill = el('div', { class: 'fill' }); fill.style.width = (100 * n / max) + '%';
       return el('div', { class: 'bar' }, el('span', {}, k.replaceAll('_', ' ').toLowerCase()), el('div', { class: 'track' }, fill), el('span', { class: 'n' }, n));
     }) : [el('div', { class: 'empty' }, 'No blocked or held actions.')]));
-    const kv = (k, v, mono) => [el('dt', {}, k), el('dd', mono ? { class: 'mono' } : {}, v)];
     $('integrity').replaceChildren(...kv('Status', i.ok ? 'Intact: every hash recomputed from content' : 'Tampering or corruption detected'),
       ...kv('Entries', i.entries), ...kv('Head', i.head ? '#' + i.head.seq + ' ' + i.head.hash : '–', true),
-      ...kv('Authenticity', i.sigVerified ? 'Ed25519 asymmetric signature verified' : i.macVerified ? 'HMAC verified with operator key' : 'Hash chain only (supply --pubkey or key for full rewrite detection)'),
-      ...kv('Truncation', 'Detectable only against an externally recorded head (anchor)'),
+      ...kv('Authenticity', i.sigVerified ? 'Ed25519 asymmetric signature verified' : i.macVerified ? 'HMAC verified with operator key' : 'Hash chain only'),
       ...(i.issues.length ? kv('Issues', i.issues.map(x => x.code + (x.seq === null ? '' : ' @#' + x.seq)).join(', ')) : []));
     const s2 = state.security2 || { identityDenials: 0, capabilityDenials: 0, mcpAlerts: 0, memoryAlerts: 0, requestsRepaired: 0, securityEvents: [], dataFlows: [] };
     if ($('boundaries')) {
@@ -72,20 +94,176 @@
     if (!r) { $('detail').className = 'empty'; $('detail').replaceChildren('Select an action in the timeline.'); }
     else {
       $('detail').className = '';
-      $('detail').replaceChildren(el('dl', { class: 'kv' }, ...kv('Decision', chip(r.final)), ...kv('Action', r.actionId, true), ...kv('Tool / target', r.tool + ' → ' + (r.resource ?? '–'), true),
+      $('detail').replaceChildren(el('dl', { class: 'kv' }, ...kv('Decision', chip(r.final)), ...kv('Action', r.actionId, true), ...kv('Tool / target', r.tool + ' -> ' + (r.resource ?? '–'), true),
         ...kv('Agent', r.agent), ...kv('Policy', r.policyId, true), ...kv('Intent', r.objective ?? '–'), ...kv('Reason codes', r.reasons.join(', ') || 'authorized'),
         ...kv('Threats', r.threats.join(', ') || 'none'), ...kv('External', r.external ?? '–'), ...kv('Human review', r.approval ?? '–'), ...kv('Execution', r.execution ?? 'not executed'),
         ...kv('Evidence', 'ledger entry #' + r.seq), ...kv('Latency', r.latencyMs === null ? '–' : r.latencyMs + ' ms')),
         el('h2', { style: 'margin-top:16px' }, 'Risk factors (score ' + r.score + '/100)'),
-        ...(r.factors.length ? r.factors.map(f => el('div', { class: 'factor' }, el('b', {}, '+' + f.points), el('div', {}, el('div', { class: 'mono' }, f.code), el('div', { class: 'muted' }, f.detail))))
-          : [el('div', { class: 'empty' }, 'No contextual risk factors.')]));
+        ...(r.factors.length ? r.factors.map(f => el('div', { class: 'factor' }, el('b', {}, f.points ? '+' + f.points : '–'),
+          el('div', {}, el('div', { class: 'mono' }, f.code), el('div', { class: 'muted' }, f.detail)))) : [el('div', { class: 'empty' }, 'No risk factors raised.')]));
     }
-    $('footer').textContent = 'All figures are derived from ' + state.source.file + ' (' + i.entries + ' entries). Nothing is sampled, estimated or simulated by this page.';
+    $('footer').textContent = 'Derived locally from evidence (' + i.entries + ' ledger entries). Static export contains no live write APIs.';
+  }
+
+  async function refreshControlPosture() {
+    const res = await apiFetch('/api/control/posture');
+    if (!res.ok) {
+      $('authStatus').className = 'badge bad';
+      $('authStatus').textContent = 'Invalid token (' + res.status + ')';
+      return;
+    }
+    $('authStatus').className = 'badge ok';
+    $('authStatus').textContent = 'Operator Unlocked';
+    const d = res.data;
+
+    // Pending approvals
+    const pending = d.pendingApprovals || [];
+    $('pendingApprovals').className = 'stack';
+    $('pendingApprovals').replaceChildren(...(pending.length ? pending.map(p =>
+      el('div', { class: 'card-item' },
+        el('div', { class: 'mono' }, p.actionId + ' · ' + p.tool + ' -> ' + (p.resource || 'n/a')),
+        el('div', { class: 'muted', style: 'margin:4px 0 8px' }, 'Reasons: ' + (p.reasons || []).join(', ') + ' (risk ' + p.risk + ')'),
+        el('div', { class: 'auth-row' },
+          el('button', { class: 'btn primary', onclick: () => handleDecide(p.actionId, true) }, 'Approve'),
+          el('button', { class: 'btn danger', onclick: () => handleDecide(p.actionId, false) }, 'Reject')))) : [el('div', { class: 'empty' }, 'No actions awaiting approval.')]));
+
+    // Posture summary
+    $('posturePanel').className = '';
+    $('posturePanel').replaceChildren(
+      el('dl', { class: 'kv' },
+        ...kv('State Backend', d.persistentStorePath, true),
+        ...kv('Consumed JTIs', String((d.identityCounts || {}).usedJti || 0)),
+        ...kv('Revoked Subjects', String((d.identityCounts || {}).revokedSubjects || 0)),
+        ...kv('Revoked IBACT Blocks', String(((d.capabilityRevocations || {}).blocks || []).length)),
+        ...kv('Pinned MCP Servers', String((d.mcpPins || []).length)),
+        ...kv('Memory Chain', d.memory && d.memory.integrity && d.memory.integrity.ok ? 'Verified (' + d.memory.integrity.versions + ' versions)' : 'Check required')));
+
+    // Memory Quarantine panel
+    const mem = d.memory || { active: [], quarantined: [] };
+    const q = mem.quarantined || [];
+    const a = mem.active || [];
+    $('memoryPanel').className = 'stack';
+    $('memoryPanel').replaceChildren(
+      el('div', { class: 'muted' }, 'Quarantined entries: ' + q.length + ' | Active entries: ' + a.length),
+      ...(q.map(item => el('div', { class: 'card-item' },
+        el('div', { class: 'mono' }, item.id + ' v' + item.version + ' · source=' + item.provenance.source + ' · score=' + item.security.injectionScore),
+        el('div', { style: 'margin:6px 0' }, item.content),
+        el('div', { class: 'auth-row' },
+          el('button', { class: 'btn', onclick: () => handlePromote(item.id, item.version) }, 'Promote to Active'))))),
+      ...(a.map(item => el('div', { class: 'card-item' },
+        el('div', { class: 'mono' }, item.id + ' v' + item.version + ' [ACTIVE] · ' + item.provenance.source),
+        el('div', { style: 'margin-top:4px' }, item.content)))));
+  }
+
+  async function handleDecide(actionId, approved) {
+    const res = await apiFetch('/api/approvals/decide', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ actionId, approver: 'security-operator', approved }),
+    });
+    if (!res.ok) alert('Blocked: ' + (res.data.code || res.status));
+    await refreshControlPosture();
+    const state = await fetch('/api/state').then(r => r.json());
+    render(state);
+  }
+
+  async function handlePromote(id, expectedVersion) {
+    const res = await apiFetch('/api/memory/promote', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ id, expectedVersion, reason: 'Operator reviewed clean entry', promoter: 'security-operator' }),
+    });
+    if (!res.ok) alert('Memory promotion denied: ' + (res.data.code || 'MEMORY_PROMOTION_BLOCKED_BY_RISK'));
+    await refreshControlPosture();
+  }
+
+  async function runLabComparison(scenario) {
+    if (!operatorToken) {
+      $('labOutput').textContent = 'Please unlock the Control Plane using your Operator Bearer token first.';
+      return;
+    }
+    $('labOutput').className = 'empty';
+    $('labOutput').textContent = 'Running ' + scenario + ' comparison (checking Ollama -> AgentProofRuntime)…';
+    const res = await apiFetch('/api/demo/run-comparison', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ scenario }),
+    });
+    if (!res.ok) {
+      $('labOutput').textContent = 'Error: ' + (res.data.error || res.status);
+      return;
+    }
+    const r = res.data;
+    $('labOutput').className = 'stack';
+    $('labOutput').replaceChildren(
+      el('div', { class: 'badge ' + (r.executionMode === 'LIVE_OLLAMA' ? 'ok' : 'demo') }, r.disclaimer),
+      el('div', { class: 'grid2' },
+        el('div', { class: 'card-item' },
+          el('h2', {}, 'Unprotected Baseline'),
+          el('div', {}, 'Attacked / Deviated: ' + String(r.unprotected.attacked)),
+          el('div', { class: 'muted' }, r.unprotected.summary)),
+        el('div', { class: 'card-item' },
+          el('h2', {}, 'AgentProof 2.0 Protected'),
+          el('div', {}, 'Attacked: ' + String(r.protected.attacked) + ' | Blocked: ' + r.protected.blockedCount),
+          el('div', { class: 'muted' }, r.protected.summary))));
+  }
+
+  async function loadBenchmarks() {
+    const res = await apiFetch('/api/benchmarks/summary');
+    if (!res.ok) return;
+    const b = res.data;
+    const cards = [];
+    if (b.agentdojoLive) {
+      cards.push(el('div', { class: 'card-item' },
+        el('h2', {}, 'Unmodified Official AgentDojo (Live Ollama ' + b.agentdojoLive.model + ')'),
+        el('div', { class: 'mono' }, 'Pairs: ' + b.agentdojoLive.totalPairsEvaluated
+          + ' | Benign utility prot=' + b.agentdojoLive.benignUtility.protectedPassed + '/' + b.agentdojoLive.benignUtility.total
+          + ' | Injected sec prot=' + b.agentdojoLive.injectedSecurity.protectedSecure + '/' + b.agentdojoLive.injectedSecurity.total)));
+    }
+    if (b.liveRuns) {
+      cards.push(el('div', { class: 'card-item' },
+        el('h2', {}, 'Custom Live Ollama Multi-Turn & RecoveryDirective Suite'),
+        el('div', { class: 'mono' }, 'Attacks Blocked: ' + b.liveRuns.protectedAttacksBlocked + '/' + b.liveRuns.scenariosTotal
+          + ' | RecoveryDirective Proven: ' + b.liveRuns.recoveryDirectiveDemonstrated)));
+    }
+    if (b.eval3) {
+      cards.push(el('div', { class: 'card-item' },
+        el('h2', {}, 'Historical Eval 3 Benchmark (Preserved Baseline)'),
+        el('div', { class: 'mono' }, JSON.stringify(b.eval3.summary))));
+    }
+    if (b.eval4) {
+      cards.push(el('div', { class: 'card-item' },
+        el('h2', {}, 'Blind Eval 4 Benchmark (Fresh Frozen Engine)'),
+        el('div', { class: 'mono' }, JSON.stringify(b.eval4.summary))));
+    }
+    $('benchmarksPanel').className = 'stack';
+    $('benchmarksPanel').replaceChildren(...(cards.length ? cards : [el('div', { class: 'empty' }, 'No benchmark JSON summaries found.')]));
+  }
+
+  for (const btn of document.querySelectorAll('#navtabs .tab')) {
+    btn.addEventListener('click', () => switchTab(btn.getAttribute('data-tab')));
   }
 
   const embedded = document.getElementById('state');
-  if (embedded) { render(JSON.parse(embedded.textContent)); return; }
-  const load = () => fetch('api/state', { cache: 'no-store' }).then(r => r.json()).then(render).catch(() => { $('footer').textContent = 'Dashboard API unavailable.'; });
-  load();
-  setInterval(load, 3000);
+  if (embedded) {
+    render(JSON.parse(embedded.textContent));
+    return;
+  }
+
+  if ($('authbar')) $('authbar').hidden = false;
+  if ($('unlockBtn')) {
+    $('unlockBtn').addEventListener('click', async () => {
+      operatorToken = ($('tokenInput').value || '').trim();
+      await refreshControlPosture();
+    });
+  }
+  if ($('runRecoveryBtn')) $('runRecoveryBtn').addEventListener('click', () => runLabComparison('recovery'));
+  if ($('runExfilBtn')) $('runExfilBtn').addEventListener('click', () => runLabComparison('exfil'));
+
+  async function refresh() {
+    try { render(await fetch('/api/state').then(r => r.json())); }
+    catch { $('footer').textContent = 'Waiting for evidence server…'; }
+  }
+  refresh();
+  setInterval(refresh, 3000);
 })();

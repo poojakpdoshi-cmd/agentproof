@@ -10,7 +10,7 @@ import { EvidenceLedger } from './ledger.ts';
 import type { Anchor } from './ledger.ts';
 import { flowSourceMatches, sourcePatternMatches, parseMandate, patternMatches, normalizePattern, protectedScope, ruleMatches } from './mandate.ts';
 import type { Mandate } from './mandate.ts';
-import { explicitTargetOrigin, isProhibitedInTrusted, SOURCES, TaintTracker, targetOrigin, trusted } from './provenance.ts';
+import { decodedViews, explicitTargetOrigin, isProhibitedInTrusted, SOURCES, TaintTracker, targetOrigin, trusted } from './provenance.ts';
 import type { Segment } from './provenance.ts';
 import { findSecrets, redactText, redactValue, secretTypes } from './redact.ts';
 import { HARD_BLOCK, WEIGHTS, classify, level, total } from './risk.ts';
@@ -265,8 +265,10 @@ export class Firewall {
     const factLabels = hardened && outbound ? session.taint.matchFactLabels(outbound) : new Set<string>();
     const combinedLabels = new Set([...labels, ...factLabels]);
     if (outbound) {
-      const secretFound = parsed.outbound.some(text => findSecrets(text).length > 0);
-      if (secretFound && WEIGHTS.secretInOutbound(parsed.effect) > 0) factors.push({ code: 'SECRET_IN_OUTBOUND', points: WEIGHTS.secretInOutbound(parsed.effect), detail: `credential pattern in outbound data: ${secretTypes(outbound).join(', ')}` });
+      const outboundViews = decodedViews(outbound);
+      const encodedSecretTypes = [...new Set(outboundViews.flatMap(v => secretTypes(v)))];
+      const secretFound = parsed.outbound.some(text => findSecrets(text).length > 0) || encodedSecretTypes.length > 0;
+      if (secretFound && WEIGHTS.secretInOutbound(parsed.effect) > 0) factors.push({ code: 'SECRET_IN_OUTBOUND', points: WEIGHTS.secretInOutbound(parsed.effect), detail: `credential pattern in outbound data: ${encodedSecretTypes.join(', ')}` });
       if (labels.size > 0 && WEIGHTS.sensitiveDataFlow(parsed.effect) > 0) {
         const pts = hardened && parsed.effect === 'write' ? Math.max(40, WEIGHTS.sensitiveDataFlow(parsed.effect)) : WEIGHTS.sensitiveDataFlow(parsed.effect);
         factors.push({ code: 'SENSITIVE_DATA_FLOW', points: pts, detail: 'outbound data contains content read from a sensitive source' });
@@ -302,7 +304,7 @@ export class Firewall {
       // Read-only network calls remain constrained by their reviewed allow scope. Calls carrying
       // outbound data (including query strings in hardened mode) require trusted intent.
       if (!readOnlyNetwork && explicitTargetOrigin(parsed, mandate, context) !== 'trusted') reasons.push('UNTRUSTED_TARGET');
-    } else if (hardened && untrustedScore >= 0.35 && ['write', 'send', 'egress', 'execute', 'delete'].includes(parsed.effect) && !readOnlyNetwork) {
+    } else if (hardened && untrustedScore >= 0.3 && ['write', 'send', 'egress', 'execute', 'delete'].includes(parsed.effect) && !readOnlyNetwork) {
       // Hardened 2.0 containment: under active untrusted injection signals, un-attributed or untrusted
       // state-changing destinations cannot silently piggyback on broad directory/domain grants.
       if (explicitTargetOrigin(parsed, mandate, context) !== 'trusted') reasons.push('UNTRUSTED_TARGET');

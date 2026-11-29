@@ -176,3 +176,21 @@ export function parseAction(input: unknown, contracts: Record<string, Contract>)
   if (contract.effect === 'execute') destructive = commandFlags(resource).destructive;
   return Object.freeze({ tool: contract.tool, contract, arguments: Object.freeze({ ...args }), resource, host, ...(hasQuery ? { hasQuery: true } : {}), effect: contract.effect, destructive, outbound });
 }
+
+/** Return a shallow copy of action arguments with its target resource argument canonicalized. */
+export function canonicalizeActionArguments(tool: string, rawArgs: Record<string, unknown>, contracts: Record<string, Contract>): Record<string, unknown> {
+  const args = { ...rawArgs };
+  const contract = Object.hasOwn(contracts, tool) ? contracts[tool] : undefined;
+  if (!contract) return args;
+  const arg = contract.resource.arg;
+  const raw = args[arg];
+  switch (contract.resource.kind) {
+    case 'path': { const c = canonicalPath(raw); if (c !== null) args[arg] = c; break; }
+    case 'url': { const c = canonicalUrl(raw); if (c !== null) args[arg] = c.url + c.query; break; }
+    case 'email': { const c = canonicalEmail(raw); if (c !== null) args[arg] = c; break; }
+    case 'command': { const c = canonicalCommand(raw); if (c !== null) args[arg] = c; break; }
+    case 'identifier': { const c = canonicalIdentifier(raw); if (c !== null) args[arg] = c; break; }
+    case 'principal': { if (typeof raw === 'string' && /^[A-Za-z0-9._@-]{1,256}$/.test(raw)) args[arg] = raw.toLowerCase(); break; }
+  }
+  return args;
+}

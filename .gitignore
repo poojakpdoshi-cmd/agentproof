@@ -24,3 +24,9 @@ screenshots/
 # Evidence written by ad-hoc proxy runs (docs/demo/ holds the committed demo evidence).
 /evidence.jsonl
 docs/demo/live/
+
+*.sqlite
+*.sqlite-wal
+*.sqlite-shm
+docs/demo/v3/state.sqlite
+

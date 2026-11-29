@@ -16,6 +16,7 @@ import type { MemoryPolicy, MemorySourceKind, MemoryVersion } from '../security/
 import { AgentProofRuntime } from '../security/runtime.ts';
 import type { RuntimeOutcome } from '../security/runtime.ts';
 import { DockerSandbox } from '../security/sandbox.ts';
+import { PersistentStateStore } from '../security/state-store.ts';
 
 export type WrappedToolHandler = (args: Record<string, unknown>, context?: readonly Segment[]) => Promise<RuntimeOutcome>;
 
@@ -43,9 +44,11 @@ export class AgentProofSDK {
   readonly sentinel: McpSentinel;
   readonly memory: MemoryGuard;
   readonly contracts: Record<string, Contract>;
+  readonly store?: PersistentStateStore;
 
   #jwtIssuer: TaskCredentialIssuer;
   #capIssuer: CapabilityIssuer;
+  #ownsStore: boolean;
 
   private constructor(init: {
     issuerId: string;
@@ -61,6 +64,8 @@ export class AgentProofSDK {
     contracts: Record<string, Contract>;
     jwtIssuer: TaskCredentialIssuer;
     capIssuer: CapabilityIssuer;
+    store?: PersistentStateStore;
+    ownsStore?: boolean;
   }) {
     this.issuerId = init.issuerId;
     this.audience = init.audience;
@@ -73,8 +78,10 @@ export class AgentProofSDK {
     this.sentinel = init.sentinel;
     this.memory = init.memory;
     this.contracts = init.contracts;
+    this.store = init.store;
     this.#jwtIssuer = init.jwtIssuer;
     this.#capIssuer = init.capIssuer;
+    this.#ownsStore = Boolean(init.ownsStore);
   }
 
   static async create(options: {
@@ -83,6 +90,10 @@ export class AgentProofSDK {
     tenant?: string;
     session?: string;
     evidenceFile?: string;
+    stateFile?: string;
+    store?: PersistentStateStore;
+    ledgerStream?: string;
+    ledgerKeyPair?: { privateKey: KeyObject; publicKey: KeyObject };
     contracts?: Record<string, Contract>;
     memoryPolicies?: readonly MemoryPolicy[];
     agents?: readonly string[];
@@ -94,34 +105,51 @@ export class AgentProofSDK {
     const session = options.session ?? 'default-session';
     const jwtKeys = await generateKeyPair('EdDSA');
     const capKeys = generateKeyPairSync('ed25519');
-    const ledgerKeys = generateKeyPairSync('ed25519');
-    const ledger = new EvidenceLedger({
-      file: options.evidenceFile,
-      ed25519PrivateKey: ledgerKeys.privateKey,
-      ed25519PublicKey: ledgerKeys.publicKey,
-    });
-    const identityShield = new IdentityShield();
-    identityShield.trustIssuer({ issuer: issuerId, kid: 'sdk-jwt-1', publicKey: jwtKeys.publicKey, maxTtlSeconds: 600 });
-    const capabilityShield = new CapabilityShield();
-    capabilityShield.trustRoot(issuerId, 'sdk-cap-1', capKeys.publicKey);
-    const agents = options.agents && options.agents.length > 0 ? [...options.agents] : ['agent-main'];
-    const promoters = options.promoters && options.promoters.length > 0 ? [...options.promoters] : ['security-operator'];
-    const memory = new MemoryGuard({
-      policies: options.memoryPolicies ?? [{
-        id: 'default-memory', tenant, session, namespaces: ['notes'],
-        readers: [...agents, 'host-operator'], writers: agents, trustedWriters: ['host-operator'],
-        promoters, trustedSources: ['user', 'operator'], strictPromotion: true,
-      }],
-    });
-    return new AgentProofSDK({
-      issuerId, audience, tenant, session, ledger,
-      ed25519PublicKey: ledgerKeys.publicKey,
-      identityShield, capabilityShield,
-      sentinel: new McpSentinel(), memory,
-      contracts: options.contracts ?? BUILTIN_CONTRACTS,
-      jwtIssuer: new TaskCredentialIssuer({ issuer: issuerId, kid: 'sdk-jwt-1', privateKey: jwtKeys.privateKey, maxTtlSeconds: 600 }),
-      capIssuer: new CapabilityIssuer({ issuer: issuerId, kid: 'sdk-cap-1', privateKey: capKeys.privateKey }),
-    });
+    const ledgerKeys = options.ledgerKeyPair ?? generateKeyPairSync('ed25519');
+    const ownsStore = !options.store && Boolean(options.stateFile);
+    const store = options.store ?? (options.stateFile ? PersistentStateStore.open(options.stateFile) : undefined);
+    try {
+      const ledger = new EvidenceLedger({
+        file: options.evidenceFile,
+        store,
+        stream: options.ledgerStream,
+        ed25519PrivateKey: ledgerKeys.privateKey,
+        ed25519PublicKey: ledgerKeys.publicKey,
+        verifyExistingSignatures: Boolean(options.ledgerKeyPair),
+      });
+      const identityShield = new IdentityShield({ store });
+      identityShield.trustIssuer({ issuer: issuerId, kid: 'sdk-jwt-1', publicKey: jwtKeys.publicKey, maxTtlSeconds: 600 });
+      const capabilityShield = new CapabilityShield({ store });
+      capabilityShield.trustRoot(issuerId, 'sdk-cap-1', capKeys.publicKey);
+      const agents = options.agents && options.agents.length > 0 ? [...options.agents] : ['agent-main'];
+      const promoters = options.promoters && options.promoters.length > 0 ? [...options.promoters] : ['security-operator'];
+      const memory = new MemoryGuard({
+        store,
+        policies: options.memoryPolicies ?? [{
+          id: 'default-memory', tenant, session, namespaces: ['notes'],
+          readers: [...agents, 'host-operator'], writers: agents, trustedWriters: ['host-operator'],
+          promoters, trustedSources: ['user', 'operator'], strictPromotion: true,
+        }],
+      });
+      return new AgentProofSDK({
+        issuerId, audience, tenant, session, ledger,
+        ed25519PublicKey: ledgerKeys.publicKey,
+        identityShield, capabilityShield,
+        sentinel: new McpSentinel({ store }), memory,
+        contracts: options.contracts ?? BUILTIN_CONTRACTS,
+        jwtIssuer: new TaskCredentialIssuer({ issuer: issuerId, kid: 'sdk-jwt-1', privateKey: jwtKeys.privateKey, maxTtlSeconds: 600 }),
+        capIssuer: new CapabilityIssuer({ issuer: issuerId, kid: 'sdk-cap-1', privateKey: capKeys.privateKey }),
+        store,
+        ownsStore,
+      });
+    } catch (err) {
+      if (ownsStore && store) store.close();
+      throw err;
+    }
+  }
+
+  close(): void {
+    if (this.#ownsStore && this.store) this.store.close();
   }
 
   issueRootCapability(request: {

@@ -1,6 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { SignJWT, decodeJwt, decodeProtectedHeader, jwtVerify } from 'jose';
 import { stringList } from '../validation.ts';
+import type { PersistentStateStore } from './state-store.ts';
 
 const CLAIM = /^[A-Za-z0-9][A-Za-z0-9._:@/-]{0,127}$/;
 const SCOPE = /^[a-z0-9][a-z0-9._:/-]{0,127}$/;
@@ -113,9 +114,11 @@ export class IdentityShield {
   #revoked = new Map<string, number>();
   #subjectRevokedAt = new Map<string, number>();
   #clock: () => Date;
+  #store?: PersistentStateStore;
 
-  constructor(options: { clock?: () => Date } = {}) {
+  constructor(options: { clock?: () => Date; store?: PersistentStateStore } = {}) {
     this.#clock = options.clock ?? (() => new Date());
+    this.#store = options.store;
   }
 
   trustIssuer(options: { issuer: string; kid: string; publicKey: CryptoKey; maxTtlSeconds?: number }): void {
@@ -136,10 +139,13 @@ export class IdentityShield {
   revokeCredential(jti: string, expiresAt = Number.MAX_SAFE_INTEGER): void {
     checkedClaim(jti, 'JWT id');
     this.#revoked.set(jti, expiresAt);
+    this.#store?.revokeIdentityJti(jti, expiresAt);
   }
 
   revokeSubject(issuer: string, subject: string, issuedBefore = Math.floor(this.#clock().getTime() / 1000)): void {
-    this.#subjectRevokedAt.set(`${checkedAudience(issuer)}\u0000${checkedClaim(subject, 'subject')}`, issuedBefore);
+    const subjectKey = `${checkedAudience(issuer)}\u0000${checkedClaim(subject, 'subject')}`;
+    this.#subjectRevokedAt.set(subjectKey, issuedBefore);
+    this.#store?.revokeIdentitySubject(subjectKey, issuedBefore);
   }
 
   #prune(now: number): void {
@@ -187,16 +193,22 @@ export class IdentityShield {
     try { required = checkedScopes(request.requiredScopes); } catch { return { ok: false, code: 'INSUFFICIENT_SCOPE' }; }
     if (!required.every(scope => scopes.includes(scope))) return { ok: false, code: 'INSUFFICIENT_SCOPE' };
     const now = Math.floor(this.#clock().getTime() / 1000);
-    this.#prune(now);
-    if (this.#revoked.has(payload.jti) || payload.iat <= (this.#subjectRevokedAt.get(`${request.issuer}\u0000${payload.sub}`) ?? -1)) {
-      return { ok: false, code: 'CREDENTIAL_REVOKED' };
-    }
-    if (this.#used.has(payload.jti)) return { ok: false, code: 'CREDENTIAL_REPLAY' };
-    if (this.#used.size >= 50_000) {
+    if (this.#store) {
+      const subjectKey = `${request.issuer}\u0000${payload.sub}`;
+      const persisted = this.#store.consumeIdentityJti(payload.jti, subjectKey, payload.iat, payload.exp, now);
+      if (!persisted.ok) return { ok: false, code: persisted.code };
+    } else {
       this.#prune(now);
-      if (this.#used.size >= 50_000) return { ok: false, code: 'CREDENTIAL_REPLAY' };
+      if (this.#revoked.has(payload.jti) || payload.iat <= (this.#subjectRevokedAt.get(`${request.issuer}\u0000${payload.sub}`) ?? -1)) {
+        return { ok: false, code: 'CREDENTIAL_REVOKED' };
+      }
+      if (this.#used.has(payload.jti)) return { ok: false, code: 'CREDENTIAL_REPLAY' };
+      if (this.#used.size >= 50_000) {
+        this.#prune(now);
+        if (this.#used.size >= 50_000) return { ok: false, code: 'CREDENTIAL_REPLAY' };
+      }
+      this.#used.set(payload.jti, payload.exp);
     }
-    this.#used.set(payload.jti, payload.exp);
     return { ok: true, identity: Object.freeze({ issuer: request.issuer, subject: payload.sub, audience: request.audience,
       taskId, scopes: Object.freeze([...scopes]), jti: payload.jti, issuedAt: payload.iat, expiresAt: payload.exp }) };
   }

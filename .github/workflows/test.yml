@@ -17,9 +17,15 @@ jobs:
         with:
           node-version: '24'
           package-manager-cache: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
       - run: npm ci --ignore-scripts --no-audit --no-fund
       - run: npm run typecheck
       - run: npm test
+      - run: npm pack --dry-run
+      - name: Verify Python SDK integration
+        run: python -m unittest discover -s python/tests -v
       - name: Verify Docker isolation backend
         if: runner.os == 'Linux'
         shell: bash
