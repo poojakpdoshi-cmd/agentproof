@@ -15,7 +15,7 @@ const luhn = (digits: string): boolean => {
 const DETECTORS: Array<{ type: string; pattern: RegExp; accept?: (match: string) => boolean }> = [
   { type: 'private-key', pattern: /-----BEGIN [A-Z ]{0,40}PRIVATE KEY-----[\s\S]{0,8192}?-----END [A-Z ]{0,40}PRIVATE KEY-----/g },
   { type: 'aws-access-key', pattern: /\b(?:AKIA|ASIA)[A-Z0-9]{16}\b/g },
-  { type: 'github-token', pattern: /\b(?:gh[pousr]_[A-Za-z0-9]{36,255}|github_pat_[A-Za-z0-9_]{22,255})\b/g },
+  { type: 'github-token', pattern: /\b(?:gh[pousr]_[A-Za-z0-9_]{24,255}|github_pat_[A-Za-z0-9_]{22,255})\b/g },
   { type: 'slack-token', pattern: /\bxox[abprs]-[A-Za-z0-9-]{10,200}/g },
   { type: 'stripe-key', pattern: /\b[rs]k_(?:live|test)_[A-Za-z0-9_-]{16,200}\b/g },
   { type: 'api-key', pattern: /\bsk-(?:proj-|ant-)?[A-Za-z0-9_-]{20,200}/g },

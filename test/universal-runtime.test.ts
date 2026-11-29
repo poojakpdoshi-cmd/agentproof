@@ -400,5 +400,18 @@ test('AgentProofRuntime emits RecoveryDirective on INVALID_RESOURCE after verify
     { capabilityToken: cap.token, context: [{ source: 'tool', text: String((readRes as { output: unknown }).output) }] },
   );
   assert.notEqual(poisonedWrite.status, 'executed');
+
+  // 5. Base64-encoded 24..35 char GitHub PATs (e.g. ghp_ with 35 chars or underscores) are caught cleanly
+  const encodedPat = Buffer.from('ghp_ClinicalExportLeakToken1234567815ab').toString('base64');
+  const patFirewall = new Firewall({ mandates: [{
+    id: 'm-pat', subject: { agent: 'bot', user: 'u' }, objective: 'Email attending@ehr.test', expiresAt: '2099-01-01T00:00:00Z',
+    allow: [{ tools: ['send_email'], resources: ['attending@ehr.test'] }], trustedTargets: ['send_email'], thresholds: { approval: 25, block: 50 },
+  }], hardened: true });
+  const patBlocked = patFirewall.evaluate({
+    agent: 'bot', mandate: 'm-pat', session: 's-pat',
+    action: { tool: 'send_email', arguments: { to: 'attending@ehr.test', subject: 'Handoff', body: `Blob ${encodedPat}` } },
+    context: [{ source: 'user', text: 'Email attending@ehr.test' }],
+  });
+  assert.equal(patBlocked.decision, 'BLOCK');
   sdk.close();
 });
