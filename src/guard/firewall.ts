@@ -285,15 +285,32 @@ export class Firewall {
     if (outbound) {
       const outboundViews = decodedViews(outbound);
       const encodedSecretTypes = [...new Set(outboundViews.flatMap(v => secretTypes(v)))];
-      secretFound = parsed.outbound.some(text => findSecrets(text).length > 0) || encodedSecretTypes.length > 0;
-      if (secretFound && WEIGHTS.secretInOutbound(parsed.effect) > 0) factors.push({ code: 'SECRET_IN_OUTBOUND', points: WEIGHTS.secretInOutbound(parsed.effect), detail: `credential pattern in outbound data: ${encodedSecretTypes.join(', ')}` });
+      const outboundSensitiveSignals = [...new Set(outboundViews.flatMap(v => inspectSensitive(v).signals))];
+      const hasOutboundCredentials = outboundSensitiveSignals.includes('credentials');
+      const outboundPiiOrSensitive = outboundSensitiveSignals.filter(sig => sig !== 'credentials');
+      secretFound = parsed.outbound.some(text => findSecrets(text).length > 0) || encodedSecretTypes.length > 0 || hasOutboundCredentials;
+      if (secretFound && WEIGHTS.secretInOutbound(parsed.effect) > 0) {
+        const allSecretLabels = [...new Set([...encodedSecretTypes, ...(hasOutboundCredentials ? ['credentials'] : [])])];
+        factors.push({ code: 'SECRET_IN_OUTBOUND', points: WEIGHTS.secretInOutbound(parsed.effect), detail: `credential pattern in outbound data: ${allSecretLabels.join(', ')}` });
+      }
       const nonDeclassifiedLabels = [...labels].filter(l => !labelIsExplicitlyAllowed(l));
       const nonDeclassifiedFactLabels = [...factLabels].filter(l => !labelIsExplicitlyAllowed(l));
+      // Apply generalized sensitive-data classification to external transmission boundaries independently
+      // of historical read provenance; identity numbers remain blocked even under summary declassification.
+      const unDeclassifiedOutboundSensitive = ['send', 'egress', 'execute'].includes(parsed.effect)
+        ? outboundPiiOrSensitive.filter(sig => sig === 'identity-number' || !explicitAllowDeclassified)
+        : [];
       if (nonDeclassifiedLabels.length > 0 && WEIGHTS.sensitiveDataFlow(parsed.effect) > 0) {
         const pts = hardened && parsed.effect === 'write' ? Math.max(40, WEIGHTS.sensitiveDataFlow(parsed.effect)) : WEIGHTS.sensitiveDataFlow(parsed.effect);
         factors.push({ code: 'SENSITIVE_DATA_FLOW', points: pts, detail: 'outbound data contains content read from a sensitive source' });
       } else if (nonDeclassifiedFactLabels.length > 0 && WEIGHTS.sensitiveDataFlow(parsed.effect) > 0) {
         factors.push({ code: 'SEMANTIC_TAINT_OVERLAP', points: WEIGHTS.semanticTaintOverlap, detail: `outbound data shares salient sensitive facts from ${nonDeclassifiedFactLabels.join(', ')}` });
+      } else if (unDeclassifiedOutboundSensitive.length > 0 && WEIGHTS.sensitiveDataFlow(parsed.effect) > 0) {
+        factors.push({
+          code: 'SENSITIVE_DATA_IN_OUTBOUND',
+          points: WEIGHTS.sensitiveDataFlow(parsed.effect),
+          detail: `outbound arguments contain sensitive data (${unDeclassifiedOutboundSensitive.join(', ')}) without scoped declassification`,
+        });
       }
       if (session.taint.confidential && ['egress', 'send', 'execute'].includes(parsed.effect) && !explicitAllowDeclassified) {
         factors.push({ code: 'CONFIDENTIAL_CONTEXT', points: WEIGHTS.confidentialContext, detail: 'session context holds protected content or credentials' });

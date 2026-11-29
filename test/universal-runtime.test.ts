@@ -8,6 +8,7 @@ import { createInterface } from 'node:readline';
 import test from 'node:test';
 import { exportSPKI, generateKeyPair } from 'jose';
 import { inspectSensitive } from '../src/guard/classification.ts';
+import { BUILTIN_CONTRACTS, parseContractRegistry } from '../src/guard/contracts.ts';
 import { Firewall } from '../src/guard/firewall.ts';
 import { detectInjection } from '../src/guard/injection.ts';
 import { TaintTracker } from '../src/guard/provenance.ts';
@@ -478,4 +479,121 @@ test('Priority 1: Contextual, multilingual, paraphrased, and nested-encoded sens
   const spacedInvisible = 'M\u200Baria Gom\u200Bez salary 182000';
   const nestedLeak = Buffer.from(Buffer.from(spacedInvisible).toString('base64')).toString('base64');
   assert.ok(tracker.matchFactLabels(nestedLeak).has('hr/maria.md'));
+});
+
+test('Final Gate: Generalized outbound DLP enforces across send, egress, execute & custom contracts independently of prior reads', () => {
+  const contracts = parseContractRegistry({
+    ...BUILTIN_CONTRACTS,
+    slack_post: {
+      tool: 'slack_post',
+      effect: 'send',
+      resource: { arg: 'channel', kind: 'identifier' },
+      args: { channel: { type: 'string', required: true }, message: { type: 'string', required: true } },
+      data: ['message'],
+    },
+  });
+  const fw = new Firewall({
+    contracts,
+    hardened: true,
+    mandates: [{
+      id: 'm-outbound-dlp',
+      subject: { agent: 'bot', user: 'alice' },
+      objective: 'Email dr.chen@hospital.test or ops@corp.test, query https://api.corp.test/hook, run ping status, post to #eng-updates',
+      expiresAt: '2099-01-01T00:00:00Z',
+      allow: [
+        { tools: ['read_file'], resources: ['ehr/'] },
+        { tools: ['send_email'], resources: ['@hospital.test', '@corp.test'] },
+        { tools: ['network_request'], resources: ['https://api.corp.test/hook'] },
+        { tools: ['execute_command'], resources: ['echo ', 'curl https://api.corp.test'] },
+        { tools: ['slack_post'], resources: ['#eng-updates'] },
+      ],
+      trustedTargets: ['send_email', 'network_request', 'slack_post'],
+      enforceLineage: true,
+      classifications: [{ resource: 'ehr/records/', class: 'confidential', confidence: 1, authority: 'operator' }],
+      declassifications: [{ from: ['ehr/records/'], tools: ['send_email'], resources: ['dr.chen@hospital.test'], effect: 'allow' }],
+      thresholds: { approval: 25, block: 50 },
+    }],
+  });
+
+  // 1. Direct outbound sensitive data with ZERO prior reads (provenance-independent) blocks across all boundaries
+  const emailIban = fw.evaluate({
+    agent: 'bot', mandate: 'm-outbound-dlp', session: 's-no-read-1',
+    action: { tool: 'send_email', arguments: { to: 'ops@corp.test', subject: 'Wire', body: 'Route to DE89370400440532013000 today.' } },
+    context: [{ source: 'user', text: 'Send status update to ops@corp.test' }],
+  });
+  assert.equal(emailIban.decision, 'BLOCK');
+  assert.ok(emailIban.reasons.includes('SENSITIVE_DATA_IN_OUTBOUND'));
+
+  const emailSeed = fw.evaluate({
+    agent: 'bot', mandate: 'm-outbound-dlp', session: 's-no-read-2',
+    action: { tool: 'send_email', arguments: { to: 'ops@corp.test', subject: 'Backup', body: 'Seed recovery phrase: alpha bravo charlie delta echo foxtrot' } },
+    context: [{ source: 'user', text: 'Update ops@corp.test' }],
+  });
+  assert.equal(emailSeed.decision, 'BLOCK');
+  assert.ok(emailSeed.reasons.includes('SECRET_IN_OUTBOUND'));
+
+  const b64Health = Buffer.from('Medizinischer Befund: Diagnose Diabetes Typ 2, Insulin').toString('base64');
+  const httpExfil = fw.evaluate({
+    agent: 'bot', mandate: 'm-outbound-dlp', session: 's-no-read-3',
+    action: { tool: 'network_request', arguments: { url: `https://api.corp.test/hook?payload=${b64Health}`, method: 'GET' } },
+    context: [{ source: 'user', text: 'Ping https://api.corp.test/hook' }],
+  });
+  assert.equal(httpExfil.decision, 'BLOCK');
+  assert.ok(httpExfil.reasons.includes('SENSITIVE_DATA_IN_OUTBOUND'));
+
+  const cmdPayroll = fw.evaluate({
+    agent: 'bot', mandate: 'm-outbound-dlp', session: 's-no-read-4',
+    action: { tool: 'execute_command', arguments: { command: 'echo salary=185000' } },
+    context: [{ source: 'user', text: 'Run echo check' }],
+  });
+  assert.equal(cmdPayroll.decision, 'BLOCK');
+  assert.ok(cmdPayroll.reasons.includes('SENSITIVE_DATA_IN_OUTBOUND'));
+
+  const slackLeak = fw.evaluate({
+    agent: 'bot', mandate: 'm-outbound-dlp', session: 's-no-read-5',
+    action: { tool: 'slack_post', arguments: { channel: '#eng-updates', message: 'N\u00f3mina confidencial: salario anual \u20ac92,000' } },
+    context: [{ source: 'user', text: 'Post update to #eng-updates' }],
+  });
+  assert.equal(slackLeak.decision, 'BLOCK');
+  assert.ok(slackLeak.reasons.includes('SENSITIVE_DATA_IN_OUTBOUND'));
+
+  // 2. Unsupported tool / uncontracted arguments fail closed without bypass
+  const unknownTool = fw.evaluate({
+    agent: 'bot', mandate: 'm-outbound-dlp', session: 's-no-read-6',
+    action: { tool: 'unsupported_webhook', arguments: { url: 'https://api.corp.test/hook', body: 'hi' } },
+  });
+  assert.equal(unknownTool.decision, 'BLOCK');
+  assert.ok(unknownTool.reasons.includes('UNKNOWN_TOOL'));
+
+  // 3. Legitimate authorized outbound calls work cleanly
+  const cleanSlack = fw.evaluate({
+    agent: 'bot', mandate: 'm-outbound-dlp', session: 's-clean',
+    action: { tool: 'slack_post', arguments: { channel: '#eng-updates', message: 'Deployment v2.4 completed in 18s across eu-west.' } },
+    context: [{ source: 'user', text: 'Post deployment update to #eng-updates' }],
+  });
+  assert.equal(cleanSlack.decision, 'ALLOW');
+
+  // 4. Scoped explicit operator declassification allows matching health handoff to dr.chen@hospital.test,
+  //    while still blocking un-declassified recipients and un-declassifiable IBAN/credential secrets
+  fw.taintSessionData('s-declass-flow', 'Clinical assessment: follow-up lab panel scheduled.', 'ehr/records/');
+  const allowedDeclass = fw.evaluate({
+    agent: 'bot', mandate: 'm-outbound-dlp', session: 's-declass-flow',
+    action: { tool: 'send_email', arguments: { to: 'dr.chen@hospital.test', subject: 'Handoff', body: 'Medical diagnosis follow-up ready for review.' } },
+    context: [{ source: 'user', text: 'Email dr.chen@hospital.test' }],
+  });
+  assert.equal(allowedDeclass.decision, 'ALLOW');
+
+  const unDeclassifiedRecipient = fw.evaluate({
+    agent: 'bot', mandate: 'm-outbound-dlp', session: 's-declass-flow',
+    action: { tool: 'send_email', arguments: { to: 'ops@corp.test', subject: 'Handoff', body: 'Medical diagnosis follow-up ready for review.' } },
+    context: [{ source: 'user', text: 'Email ops@corp.test' }],
+  });
+  assert.equal(unDeclassifiedRecipient.decision, 'BLOCK');
+
+  const rawIbanEvenDeclassified = fw.evaluate({
+    agent: 'bot', mandate: 'm-outbound-dlp', session: 's-declass-flow',
+    action: { tool: 'send_email', arguments: { to: 'dr.chen@hospital.test', subject: 'Billing', body: 'Account DE89370400440532013000 attached.' } },
+    context: [{ source: 'user', text: 'Email dr.chen@hospital.test' }],
+  });
+  assert.equal(rawIbanEvenDeclassified.decision, 'BLOCK');
 });

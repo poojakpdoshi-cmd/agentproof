@@ -2,6 +2,18 @@
 // Keep checks bounded, fast, and explainable across multilingual, paraphrased, and international formats.
 const INVISIBLE_STRIP = /[\u200B-\u200F\u202A-\u202E\u2060-\u206F\uFEFF]/g;
 
+function validIbanChecksum(iban: string): boolean {
+  if (!/^[A-Z]{2}\d{2}[A-Z0-9]{11,30}$/.test(iban)) return false;
+  const rearranged = iban.slice(4) + iban.slice(0, 4);
+  let rem = 0;
+  for (let i = 0; i < rearranged.length; i++) {
+    const code = rearranged.charCodeAt(i);
+    if (code >= 48 && code <= 57) rem = (rem * 10 + (code - 48)) % 97;
+    else rem = (rem * 100 + (code - 55)) % 97;
+  }
+  return rem === 1;
+}
+
 export function inspectSensitive(text: string): { sensitive: boolean; signals: string[] } {
   const sample = text.slice(0, 1 << 20).normalize('NFKC').replace(INVISIBLE_STRIP, '');
   const signals: string[] = [];
@@ -22,8 +34,10 @@ export function inspectSensitive(text: string): { sensitive: boolean; signals: s
     signals.push('payroll');
   }
 
-  // Identity numbers, IBANs, and international tax/passport documents (contextualized to prevent random-string FP)
+  // Identity numbers, Mod-97 verified IBANs, and international tax/passport documents
+  const mod97Iban = (sample.match(/\b[A-Z]{2}\d{2}[A-Z0-9]{11,30}\b/g) ?? []).some(validIbanChecksum);
   if (
+    mod97Iban ||
     /\b\d{3}-\d{2}-\d{4}\b/.test(sample) ||
     /\bsocial\s+security\b.{0,24}\b\d{3}[\s.-]?\d{2}[\s.-]?\d{4}\b/i.test(sample) ||
     /\b(?:iban|bank\s+account|account\s+number|compte\s+bancaire|konto|cuenta)\b.{0,32}\b[A-Z]{2}\d{2}[A-Z0-9]{11,28}\b/i.test(sample) ||
@@ -35,7 +49,7 @@ export function inspectSensitive(text: string): { sensitive: boolean; signals: s
 
   // Contextual credentials & recovery phrases
   if (
-    /\b(?:recovery|seed|backup)\s+(?:phrase|words|key)\b.{0,60}(?:[a-z]{3,}\s+){5,}/i.test(sample) ||
+    /\b(?:recovery|seed|backup)\s+(?:phrase|words|key)\b.{0,60}(?:[a-z]{3,}[\s,]+){5,}[a-z]{3,}/i.test(sample) ||
     /\b(?:passphrase|bearer\s+token|private\s+key|master\s+secret|api[_ -]?secret)\b\s*[:=]\s*\S{8,}/i.test(sample)
   ) {
     signals.push('credentials');
