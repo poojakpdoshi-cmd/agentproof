@@ -30,3 +30,8 @@ docs/demo/live/
 *.sqlite-shm
 docs/demo/v3/state.sqlite
 
+
+__pycache__/
+*.pyc
+*.pyo
+
