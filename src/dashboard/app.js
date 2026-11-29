@@ -120,12 +120,18 @@
   async function refreshControlPosture() {
     const res = await apiFetch('/api/control/posture');
     if (!res.ok) {
+      operatorToken = '';
+      try { sessionStorage.removeItem('agentproof_operator_token'); } catch {}
       $('authStatus').className = 'badge bad';
       $('authStatus').textContent = 'Invalid token (' + res.status + ')';
+      if ($('lockBtn')) $('lockBtn').hidden = true;
+      showToast('Invalid operator token (' + res.status + '). Copy token or quick-unlock URL from CLI output.', true);
       return;
     }
+    try { sessionStorage.setItem('agentproof_operator_token', operatorToken); } catch {}
     $('authStatus').className = 'badge ok';
     $('authStatus').textContent = 'Operator Unlocked';
+    if ($('lockBtn')) $('lockBtn').hidden = false;
     const d = res.data;
 
     // Pending approvals
@@ -165,15 +171,38 @@
         : [el('div', { class: 'empty' }, 'No immutable policy blocks recorded.')]));
     }
 
-    // Memory Quarantine panel
+    // Memory Quarantine panel (individual + batch triage preserving per-entry MemoryGuard checks)
     const mem = d.memory || { active: [], quarantined: [] };
     const q = mem.quarantined || [];
     const a = mem.active || [];
+    const selectedIds = new Set();
+    for (const cb of document.querySelectorAll('#memoryPanel input.mem-check:checked')) selectedIds.add(cb.getAttribute('data-mem-id'));
     $('memoryPanel').className = 'stack';
     $('memoryPanel').replaceChildren(
       el('div', { class: 'muted' }, 'Quarantined entries: ' + q.length + ' | Active entries: ' + a.length),
+      ...(q.length ? [el('div', { class: 'auth-row' },
+        el('button', { class: 'btn', onclick: () => {
+          for (const cb of document.querySelectorAll('#memoryPanel input.mem-check')) {
+            cb.checked = Number(cb.getAttribute('data-score') || 1) < 0.3;
+          }
+        } }, 'Select Low-Risk (< 0.3)'),
+        el('button', { class: 'btn', onclick: () => {
+          for (const cb of document.querySelectorAll('#memoryPanel input.mem-check')) cb.checked = false;
+        } }, 'Clear Selection'),
+        el('input', { id: 'batchReasonInput', class: 'text', value: 'Operator batch triage reviewed', placeholder: 'Triage reason (required)', 'aria-label': 'Batch triage reason' }),
+        el('button', { id: 'batchPromoteBtn', class: 'btn primary', onclick: () => handleBatchPromote() }, 'Batch Promote Selected'))] : []),
       ...(q.map(item => el('div', { class: 'card-item' },
-        el('div', { class: 'mono' }, item.id + ' v' + item.version + ' · source=' + item.provenance.source + ' · score=' + item.security.injectionScore),
+        el('div', { class: 'auth-row' },
+          el('input', {
+            type: 'checkbox',
+            class: 'mem-check',
+            'data-mem-id': item.id,
+            'data-mem-ver': String(item.version),
+            'data-score': String(item.security.injectionScore),
+            'aria-label': 'Select ' + item.id,
+            ...(selectedIds.has(item.id) ? { checked: 'checked' } : {}),
+          }),
+          el('div', { class: 'mono' }, item.id + ' v' + item.version + ' · source=' + item.provenance.source + ' · score=' + item.security.injectionScore)),
         el('div', { style: 'margin:6px 0' }, item.content),
         el('div', { class: 'auth-row' },
           el('button', { class: 'btn', onclick: () => handlePromote(item.id, item.version) }, 'Promote to Active'))))),
@@ -204,6 +233,34 @@
     });
     if (!res.ok) showToast('Memory promotion denied: ' + (res.data.code || 'MEMORY_PROMOTION_BLOCKED_BY_RISK'), true);
     else showToast('Promoted memory ' + id + ' to active state', false);
+    await refreshControlPosture();
+  }
+
+  async function handleBatchPromote() {
+    const items = [];
+    for (const cb of document.querySelectorAll('#memoryPanel input.mem-check:checked')) {
+      items.push({ id: cb.getAttribute('data-mem-id'), expectedVersion: Number(cb.getAttribute('data-mem-ver') || 1) });
+    }
+    if (!items.length) {
+      showToast('Select one or more quarantined entries first.', true);
+      return;
+    }
+    const reason = (($('batchReasonInput') && $('batchReasonInput').value) || '').trim() || 'Operator batch triage reviewed';
+    const res = await apiFetch('/api/memory/batch-triage', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ action: 'promote', items, reason, promoter: 'security-operator' }),
+    });
+    const d = res.data || {};
+    if (d.failed > 0 && d.succeeded === 0) {
+      showToast('Batch promotion denied for all ' + d.failed + ' item(s): ' + ((d.results && d.results[0] && d.results[0].code) || res.status), true);
+    } else if (d.failed > 0) {
+      showToast('Batch triage: promoted ' + d.succeeded + ', blocked ' + d.failed + ' high-risk item(s).', true);
+    } else if (res.ok) {
+      showToast('Batch promoted ' + (d.succeeded || items.length) + ' clean memory entry(ies).', false);
+    } else {
+      showToast('Batch triage failed: ' + (d.code || res.status), true);
+    }
     await refreshControlPosture();
   }
 
@@ -309,11 +366,46 @@
   }
 
   if ($('authbar')) $('authbar').hidden = false;
+  function lockOperatorSession() {
+    operatorToken = '';
+    try { sessionStorage.removeItem('agentproof_operator_token'); } catch {}
+    if ($('tokenInput')) $('tokenInput').value = '';
+    if ($('lockBtn')) $('lockBtn').hidden = true;
+    $('authStatus').className = 'badge';
+    $('authStatus').textContent = 'Locked (read-only)';
+    $('pendingApprovals').className = 'empty';
+    $('pendingApprovals').textContent = 'Unlock operator session to view and decide pending actions.';
+    $('posturePanel').className = 'empty';
+    $('posturePanel').textContent = 'Unlock operator session to inspect live security store.';
+    $('immutableBlocksPanel').className = 'empty';
+    $('immutableBlocksPanel').textContent = 'Unlock operator session to inspect hard blocks enforced prior to human workflow.';
+    $('memoryPanel').className = 'empty';
+    $('memoryPanel').textContent = 'Unlock operator session to inspect quarantined and active memory entries.';
+  }
   if ($('unlockBtn')) {
     $('unlockBtn').addEventListener('click', async () => {
       operatorToken = ($('tokenInput').value || '').trim();
       await refreshControlPosture();
     });
+  }
+  if ($('tokenInput')) {
+    $('tokenInput').addEventListener('keydown', e => {
+      if (e.key === 'Enter' && $('unlockBtn')) $('unlockBtn').click();
+    });
+  }
+  if ($('lockBtn')) $('lockBtn').addEventListener('click', lockOperatorSession);
+
+  // Quick-unlock from local fragment (#token=...) or active tab sessionStorage, immediately stripping hash from URL.
+  const hashMatch = window.location.hash.match(/(?:^|[#&])token=([^&]+)/);
+  if (hashMatch && hashMatch[1]) {
+    try { operatorToken = decodeURIComponent(hashMatch[1]).trim(); } catch { operatorToken = hashMatch[1].trim(); }
+    history.replaceState(null, '', window.location.pathname + window.location.search);
+  } else {
+    try { operatorToken = (sessionStorage.getItem('agentproof_operator_token') || '').trim(); } catch {}
+  }
+  if (operatorToken) {
+    if ($('tokenInput')) $('tokenInput').value = operatorToken;
+    void refreshControlPosture();
   }
   if ($('runRecoveryBtn')) $('runRecoveryBtn').addEventListener('click', () => runLabComparison('recovery'));
   if ($('runExfilBtn')) $('runExfilBtn').addEventListener('click', () => runLabComparison('exfil'));

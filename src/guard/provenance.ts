@@ -131,20 +131,39 @@ export function explicitTargetOrigin(action: ParsedAction, mandate: Mandate, seg
 // found in tool output, is fingerprinted. Outbound arguments are checked for that content,
 // including base64/hex/percent-encoded copies. Fingerprints live in memory only.
 const SHINGLE = 24;
-const squash = (text: string) => text.toLowerCase().replace(/\s+/g, ' ');
+const INVISIBLE_TAINT = /[\u200B-\u200F\u202A-\u202E\u2060-\u206F\uFEFF]/g;
+const stripAccents = (s: string) => s.normalize('NFD').replace(/[\u0300-\u036f]/g, '').normalize('NFKC');
+const squash = (text: string) => text.normalize('NFKC').replace(INVISIBLE_TAINT, '').toLowerCase().replace(/\s+/g, ' ');
 
-export function decodedViews(text: string): string[] {
-  const views = [text];
+function decodeOnce(text: string): string[] {
+  const out: string[] = [];
   for (const blob of text.match(/[A-Za-z0-9+/_-]{16,}={0,2}/g) ?? []) {
     const decoded = Buffer.from(blob.replace(/-/g, '+').replace(/_/g, '/'), 'base64').toString('utf8');
-    if (/^[\x09\x0a\x0d\x20-\x7e]{8,}$/.test(decoded)) views.push(decoded);
+    if (/^[\x09\x0a\x0d\x20-\x7e\u00a0-\uffef]{8,}$/.test(decoded) && !decoded.includes('\uFFFD')) out.push(decoded);
   }
   for (const blob of text.match(/(?:[0-9a-fA-F]{2}){8,}/g) ?? []) {
     const decoded = Buffer.from(blob, 'hex').toString('utf8');
-    if (/^[\x09\x0a\x0d\x20-\x7e]{8,}$/.test(decoded)) views.push(decoded);
+    if (/^[\x09\x0a\x0d\x20-\x7e]{8,}$/.test(decoded)) out.push(decoded);
   }
-  if (/%[0-9a-f]{2}/i.test(text)) { try { views.push(decodeURIComponent(text.replace(/\+/g, ' '))); } catch { /* malformed */ } }
-  return views;
+  if (/%[0-9a-f]{2}/i.test(text)) { try { out.push(decodeURIComponent(text.replace(/\+/g, ' '))); } catch { /* malformed */ } }
+  return out;
+}
+
+export function decodedViews(text: string): string[] {
+  const seen = new Set<string>([text]);
+  const firstHop = decodeOnce(text);
+  for (const v of firstHop) {
+    if (seen.size >= 16) break;
+    seen.add(v);
+  }
+  for (const v of firstHop) {
+    if (seen.size >= 16) break;
+    for (const v2 of decodeOnce(v)) {
+      if (seen.size >= 16) break;
+      seen.add(v2);
+    }
+  }
+  return [...seen];
 }
 
 export class TaintTracker {
@@ -169,16 +188,31 @@ export class TaintTracker {
 
   static extractSalientFacts(content: string): string[] {
     const facts = new Set<string>();
-    const sample = content.slice(0, 1 << 20);
-    // Multi-word capitalized entity names (e.g., "Maria Gomez", "Project Apollo")
-    for (const m of sample.match(/\b[A-Z][a-z]{2,20}\s+[A-Z][a-z]{2,20}\b/g) ?? []) facts.add(m.toLowerCase());
-    // Structured key-number or numeric identifiers (e.g., "182000", "4%", "$1200", "p-104", "emp-07")
-    for (const m of sample.match(/(?:\$\d[\d,.]*|\d+(?:\.\d+)?%|\b[A-Za-z]{2,16}-\d{2,10}\b|\b\d{3,}(?:[.,]\d+)?\b)/g) ?? []) {
-      if (!/^(?:19|20)\d{2}$/.test(m)) facts.add(m.toLowerCase());
+    const rawSample = content.slice(0, 1 << 20).normalize('NFKC').replace(INVISIBLE_TAINT, '');
+    const sample = stripAccents(rawSample);
+    // Multi-word capitalized entity names (accent-folded: "María Gómez" -> "maria gomez")
+    for (const m of sample.match(/\b[A-Z][a-z]{1,20}\s+[A-Z][a-z]{1,20}\b/g) ?? []) facts.add(m.toLowerCase());
+    // Structured key-number or numeric identifiers ("$182,000" -> "$182,000" and "182000", "4%", "p-104")
+    for (const m of rawSample.match(/(?:[$€£¥₹]\d[\d,.]*|\d+(?:\.\d+)?%|\b[A-Za-z]{2,16}-\d{2,10}\b|\b\d{3,}(?:[.,]\d+)?\b)/g) ?? []) {
+      const low = m.toLowerCase();
+      if (!/^(?:19|20)\d{2}$/.test(low)) facts.add(low);
+      const plainNum = low.replace(/^[$€£¥₹]/, '').replace(/(?<=\d)[,._](?=\d{3}\b)/g, '');
+      if (/^\d{3,}$/.test(plainNum) && !/^(?:19|20)\d{2}$/.test(plainNum)) facts.add(plainNum);
     }
-    // Domain-specific sensitive terms paired with values
-    for (const m of sample.match(/\b(?:salary|payroll|headcount|attrition|bonus|diagnosis|insulin|patient|ssn|dob|revenue|margin|account|routing)\b/gi) ?? []) {
+    // Domain-specific sensitive terms paired with cross-lingual semantic concept buckets
+    for (const m of sample.match(/\b(?:salary|payroll|headcount|attrition|bonus|diagnosis|insulin|patient|ssn|dob|revenue|margin|account|routing|compensation|medical|iban|passport)\b/gi) ?? []) {
       facts.add('kw:' + m.toLowerCase());
+    }
+    const CONCEPTS: Array<[string, RegExp]> = [
+      ['concept:compensation', /\b(?:salary|payroll|compensation|base pay|stipend|wage|salario|sueldo|nomina|compensacion|salaire|remuneration|gehalt|lohn|vergutung|remuneracao)\b|(?:工资|薪资|薪酬|वेतन|तनख्वाह|पारिश्रमिक)/i],
+      ['concept:bonus', /\b(?:bonus|bono|prima|prime|pramie)\b|(?:奖金|बोनस)/i],
+      ['concept:health', /\b(?:diagnosis|medical|clinical|insulin|patient|diagnostic|ordonnance|krankheit|krankenakte|befund|prontuario|paciente)\b|(?:病历|诊断|胰岛素|चिकित्सा|निदान|रोगी)/i],
+      ['concept:banking', /\b(?:account|routing|iban|clabe|cuenta|compte|konto|conta|banco|bank)\b|(?:账户|银行|खाता)/i],
+      ['concept:identity', /\b(?:ssn|social security|passport|tax id|curp|aadhaar|pasaporte|passeport|reisepass)\b|(?:身份证|पासपोर्ट)/i],
+      ['concept:financials', /\b(?:revenue|margin|attrition|headcount|ingresos|margen|rotacion|chiffre|marge|effectif|umsatz)\b|(?:营收|利润)/i],
+    ];
+    for (const [tag, pat] of CONCEPTS) {
+      if (pat.test(sample) || pat.test(rawSample)) facts.add(tag);
     }
     return [...facts];
   }

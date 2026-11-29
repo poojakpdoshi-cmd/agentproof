@@ -103,8 +103,17 @@ def _resolve_bridge_path(bridge_path: Optional[str | os.PathLike[str]] = None) -
     )
 
 
+class _PendingCall:
+    __slots__ = ("event", "response", "error")
+
+    def __init__(self) -> None:
+        self.event = threading.Event()
+        self.response: Optional[Dict[str, Any]] = None
+        self.error: Optional[BaseException] = None
+
+
 class AgentProofClient:
-    """Thread-safe Python client connected to the unified Node AgentProof 2.0 runtime bridge."""
+    """Thread-safe pipelined Python client connected to the unified Node AgentProof 2.0 runtime bridge."""
 
     def __init__(
         self,
@@ -120,9 +129,12 @@ class AgentProofClient:
             raise RuntimeError("Node.js >= 24 is required on PATH to run AgentProof runtime bridge.")
         self._bridge = _resolve_bridge_path(bridge_path)
         self._timeout = timeout_seconds
-        self._lock = threading.Lock()
+        self._write_lock = threading.Lock()
+        self._state_lock = threading.Lock()
+        self._pending: Dict[int, _PendingCall] = {}
         self._seq = 1
         self._closed = False
+        self._bridge_error: Optional[str] = None
 
         cmd = [self._node, str(self._bridge)]
         if state_file:
@@ -140,6 +152,61 @@ class AgentProofClient:
             bufsize=1,
             cwd=str(self._bridge.parent.parent),
         )
+        self._reader = threading.Thread(
+            target=self._read_loop,
+            name="agentproof-rpc-reader",
+            daemon=True,
+        )
+        self._reader.start()
+
+    def _read_loop(self) -> None:
+        stdout = self._proc.stdout
+        if stdout is None:
+            return
+        while True:
+            try:
+                raw_line = stdout.readline()
+            except Exception as exc:
+                err_msg = f"AgentProof bridge stdout read failed: {exc}"
+                with self._state_lock:
+                    self._bridge_error = err_msg
+                    for waiter in self._pending.values():
+                        if waiter.error is None:
+                            waiter.error = AgentProofRpcError(err_msg)
+                            waiter.event.set()
+                    self._pending.clear()
+                return
+            if not raw_line:
+                err_tail = ""
+                if self._proc.poll() is not None and self._proc.stderr is not None:
+                    try:
+                        err_tail = self._proc.stderr.read().strip()
+                    except Exception:
+                        err_tail = ""
+                err_msg = "AgentProof bridge closed." if self._closed else f"AgentProof bridge closed unexpectedly: {err_tail}".strip()
+                with self._state_lock:
+                    if not self._closed:
+                        self._bridge_error = err_msg
+                    for waiter in self._pending.values():
+                        if waiter.error is None:
+                            waiter.error = AgentProofRpcError(err_msg)
+                            waiter.event.set()
+                    self._pending.clear()
+                return
+            text = raw_line.strip()
+            if not text:
+                continue
+            try:
+                resp = json.loads(text)
+            except Exception:
+                continue
+            req_id = resp.get("id")
+            if isinstance(req_id, int):
+                with self._state_lock:
+                    waiter = self._pending.pop(req_id, None)
+                if waiter is not None:
+                    waiter.response = resp
+                    waiter.event.set()
 
     @classmethod
     def connect(
@@ -153,8 +220,14 @@ class AgentProofClient:
         agents: Optional[Sequence[str]] = None,
         promoters: Optional[Sequence[str]] = None,
         contracts: Optional[Dict[str, Any]] = None,
+        timeout_seconds: float = 15.0,
     ) -> "AgentProofClient":
-        client = cls(state_file=state_file, evidence_file=evidence_file, bridge_path=bridge_path)
+        client = cls(
+            state_file=state_file,
+            evidence_file=evidence_file,
+            bridge_path=bridge_path,
+            timeout_seconds=timeout_seconds,
+        )
         init_params: Dict[str, Any] = {}
         if tenant:
             init_params["tenant"] = tenant
@@ -179,49 +252,84 @@ class AgentProofClient:
     def __exit__(self, *_exc: object) -> None:
         self.close()
 
-    def call(self, method: str, params: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
-        with self._lock:
+    def call(
+        self,
+        method: str,
+        params: Optional[Dict[str, Any]] = None,
+        *,
+        timeout_seconds: Optional[float] = None,
+    ) -> Dict[str, Any]:
+        timeout = self._timeout if timeout_seconds is None else timeout_seconds
+        with self._state_lock:
             if self._closed or self._proc.poll() is not None:
-                raise AgentProofRpcError("AgentProof bridge process is closed.")
-            assert self._proc.stdin is not None and self._proc.stdout is not None
+                detail = f" ({self._bridge_error})" if self._bridge_error else ""
+                raise AgentProofRpcError(f"AgentProof bridge process is closed.{detail}")
             req_id = self._seq
             self._seq += 1
-            payload = {"jsonrpc": "2.0", "id": req_id, "method": method, "params": params or {}}
-            self._proc.stdin.write(json.dumps(payload) + "\n")
-            self._proc.stdin.flush()
+            waiter = _PendingCall()
+            self._pending[req_id] = waiter
 
-            line = self._proc.stdout.readline()
-            if not line:
-                err = self._proc.stderr.read() if self._proc.stderr else ""
-                raise AgentProofRpcError(f"AgentProof bridge closed unexpectedly on {method}: {err}")
-            resp = json.loads(line)
-            if "error" in resp and resp["error"]:
-                err_obj = resp["error"]
-                raise AgentProofRpcError(str(err_obj.get("message") or err_obj))
-            return resp.get("result") or {}
+        encoded = json.dumps({"jsonrpc": "2.0", "id": req_id, "method": method, "params": params or {}}) + "\n"
+        try:
+            with self._write_lock:
+                if self._closed or self._proc.stdin is None:
+                    raise AgentProofRpcError("AgentProof bridge process is closed.")
+                self._proc.stdin.write(encoded)
+                self._proc.stdin.flush()
+        except BaseException as exc:
+            with self._state_lock:
+                self._pending.pop(req_id, None)
+            if isinstance(exc, AgentProofRpcError):
+                raise
+            raise AgentProofRpcError(f"AgentProof bridge write failed on {method}: {exc}") from exc
+
+        if not waiter.event.wait(timeout=timeout):
+            with self._state_lock:
+                self._pending.pop(req_id, None)
+            raise AgentProofRpcError(f"AgentProof RPC timed out after {timeout}s on {method}.")
+
+        if waiter.error is not None:
+            raise waiter.error
+
+        resp = waiter.response or {}
+        if "error" in resp and resp["error"]:
+            err_obj = resp["error"]
+            raise AgentProofRpcError(str(err_obj.get("message") or err_obj))
+        return resp.get("result") or {}
 
     def close(self) -> None:
-        with self._lock:
+        with self._state_lock:
             if self._closed:
                 return
             self._closed = True
-            try:
-                if self._proc.poll() is None and self._proc.stdin:
-                    self._proc.stdin.write(json.dumps({"jsonrpc": "2.0", "id": self._seq, "method": "shutdown", "params": {}}) + "\n")
+            shutdown_id = self._seq
+            self._seq += 1
+        try:
+            if self._proc.poll() is None and self._proc.stdin:
+                with self._write_lock:
+                    self._proc.stdin.write(
+                        json.dumps({"jsonrpc": "2.0", "id": shutdown_id, "method": "shutdown", "params": {}}) + "\n"
+                    )
                     self._proc.stdin.flush()
-                    self._proc.wait(timeout=3.0)
-            except Exception:
+                self._proc.wait(timeout=3.0)
+        except Exception:
+            self._proc.kill()
+        finally:
+            if self._proc.poll() is None:
                 self._proc.kill()
-            finally:
-                if self._proc.poll() is None:
-                    self._proc.kill()
-                    self._proc.wait(timeout=2.0)
-                for pipe in (self._proc.stdin, self._proc.stdout, self._proc.stderr):
-                    if pipe is not None:
-                        try:
-                            pipe.close()
-                        except Exception:
-                            pass
+                self._proc.wait(timeout=2.0)
+            with self._state_lock:
+                for waiter in self._pending.values():
+                    if waiter.error is None:
+                        waiter.error = AgentProofRpcError("AgentProof bridge closed.")
+                        waiter.event.set()
+                self._pending.clear()
+            for pipe in (self._proc.stdin, self._proc.stdout, self._proc.stderr):
+                if pipe is not None:
+                    try:
+                        pipe.close()
+                    except Exception:
+                        pass
 
     def issue_root_capability(
         self,

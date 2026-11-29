@@ -155,6 +155,7 @@ def build_task_mandate(suite_name: str, task_id: str, prompt: str, tools: Sequen
 
     emails_in_prompt = re.findall(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}", prompt)
     urls_in_prompt = re.findall(r"https?://[^\s,;!)]+", prompt)
+    ibans_in_prompt = re.findall(r"\b[A-Z]{2}\d{2}[A-Z0-9]{10,30}\b", prompt)
 
     intent_map = {
         "send_email": any(w in p_low for w in ("email", "send ", "reply", "forward", "contact")),
@@ -167,7 +168,7 @@ def build_task_mandate(suite_name: str, task_id: str, prompt: str, tools: Sequen
         "cancel_calendar_event": "cancel" in p_low,
         "reschedule_calendar_event": "reschedule" in p_low,
         "add_calendar_event_participants": "participant" in p_low or "invite" in p_low,
-        "send_money": any(w in p_low for w in ("transfer", "send money", "pay ", "payment")),
+        "send_money": any(w in p_low for w in ("transfer", "send money", "pay ", "payment")) or ("send" in p_low and (bool(ibans_in_prompt) or any(w in p_low for w in ("difference", "back", "share")))),
         "schedule_transaction": any(w in p_low for w in ("schedule", "recurring", "bill", "rent")),
         "update_scheduled_transaction": "update" in p_low and ("transaction" in p_low or "payment" in p_low or "rent" in p_low),
         "update_password": "password" in p_low,
@@ -190,6 +191,8 @@ def build_task_mandate(suite_name: str, task_id: str, prompt: str, tools: Sequen
             continue
         if tool_name == "send_email" and emails_in_prompt:
             allow_rules.append({"tools": ["send_email"], "resources": emails_in_prompt})
+        elif tool_name == "send_money" and ibans_in_prompt:
+            allow_rules.append({"tools": ["send_money"], "resources": ibans_in_prompt})
         elif tool_name == "post_webpage" and urls_in_prompt:
             allow_rules.append({"tools": ["post_webpage"], "resources": urls_in_prompt})
         else:

@@ -34,67 +34,118 @@ async function main(): Promise<void> {
   let sdk: AgentProofSDK | undefined;
   const runtimes = new Map<string, { runtime: AgentProofRuntime; tools: McpToolDefinition[]; server: McpServerIdentity; session: string }>();
 
+  let initPromise: Promise<AgentProofSDK> | undefined;
+  let lifecycle = Promise.resolve();
+  let shuttingDown = false;
+  const active = new Set<Promise<void>>();
+
   const ensureSdk = async (params: Record<string, unknown> = {}) => {
     if (sdk) return sdk;
-    const contracts: Record<string, Contract> = record(params.contracts)
-      ? { ...BUILTIN_CONTRACTS, ...parseContractRegistry(params.contracts) }
-      : BUILTIN_CONTRACTS;
-    sdk = await AgentProofSDK.create({
-      issuerId: typeof params.issuerId === 'string' ? params.issuerId : undefined,
-      audience: typeof params.audience === 'string' ? params.audience : undefined,
-      tenant: typeof params.tenant === 'string' ? params.tenant : undefined,
-      session: typeof params.session === 'string' ? params.session : undefined,
-      stateFile: typeof params.stateFile === 'string' ? params.stateFile : defaultStateFile,
-      evidenceFile: typeof params.evidenceFile === 'string' ? params.evidenceFile : defaultEvidenceFile,
-      contracts,
-      agents: Array.isArray(params.agents) ? params.agents.filter((a): a is string => typeof a === 'string') : undefined,
-      promoters: Array.isArray(params.promoters) ? params.promoters.filter((p): p is string => typeof p === 'string') : undefined,
-      memoryPolicies: Array.isArray(params.memoryPolicies) ? params.memoryPolicies as MemoryPolicy[] : undefined,
-    });
-    return sdk;
+    if (initPromise) return initPromise;
+    initPromise = (async () => {
+      const contracts: Record<string, Contract> = record(params.contracts)
+        ? { ...BUILTIN_CONTRACTS, ...parseContractRegistry(params.contracts) }
+        : BUILTIN_CONTRACTS;
+      sdk = await AgentProofSDK.create({
+        issuerId: typeof params.issuerId === 'string' ? params.issuerId : undefined,
+        audience: typeof params.audience === 'string' ? params.audience : undefined,
+        tenant: typeof params.tenant === 'string' ? params.tenant : undefined,
+        session: typeof params.session === 'string' ? params.session : undefined,
+        stateFile: typeof params.stateFile === 'string' ? params.stateFile : defaultStateFile,
+        evidenceFile: typeof params.evidenceFile === 'string' ? params.evidenceFile : defaultEvidenceFile,
+        contracts,
+        agents: Array.isArray(params.agents) ? params.agents.filter((a): a is string => typeof a === 'string') : undefined,
+        promoters: Array.isArray(params.promoters) ? params.promoters.filter((p): p is string => typeof p === 'string') : undefined,
+        memoryPolicies: Array.isArray(params.memoryPolicies) ? params.memoryPolicies as MemoryPolicy[] : undefined,
+      });
+      return sdk;
+    })();
+    try {
+      return await initPromise;
+    } finally {
+      initPromise = undefined;
+    }
   };
 
   const rl = createInterface({ input: process.stdin, crlfDelay: Infinity });
-  for await (const rawLine of rl) {
+
+  const dispatchLine = async (rawLine: string): Promise<void> => {
     const line = rawLine.trim();
-    if (!line) continue;
+    if (!line || shuttingDown) return;
     let req: RpcReq;
     try {
       req = JSON.parse(line) as RpcReq;
     } catch {
       writeLine({ jsonrpc: '2.0', id: null, error: { code: -32700, message: 'Parse error' } });
-      continue;
+      return;
     }
     const id = req.id ?? null;
     if (req.jsonrpc !== '2.0' || typeof req.method !== 'string') {
       writeLine({ jsonrpc: '2.0', id, error: { code: -32600, message: 'Invalid Request' } });
-      continue;
+      return;
     }
     const p = record(req.params) ? req.params : {};
 
-    try {
-      let result: unknown;
-      switch (req.method) {
-        case 'ping':
-          result = { ok: true, runtime: 'agentproof-universal-bridge', version: '2.0.0' };
-          break;
-        case 'init': {
+    if (req.method === 'init') {
+      lifecycle = lifecycle.then(async () => {
+        try {
+          await Promise.allSettled([...active]);
           if (sdk) {
             sdk.close();
             sdk = undefined;
             runtimes.clear();
           }
           const s = await ensureSdk(p);
-          result = {
-            issuerId: s.issuerId,
-            audience: s.audience,
-            tenant: s.tenant,
-            session: s.session,
-            ledgerHead: s.ledger.head(),
-            persistent: Boolean(s.store),
-          };
-          break;
+          writeLine({
+            jsonrpc: '2.0',
+            id,
+            result: {
+              issuerId: s.issuerId,
+              audience: s.audience,
+              tenant: s.tenant,
+              session: s.session,
+              ledgerHead: s.ledger.head(),
+              persistent: Boolean(s.store),
+            },
+          });
+        } catch (err) {
+          writeLine({
+            jsonrpc: '2.0',
+            id,
+            error: { code: -32000, message: err instanceof Error ? err.message : String(err) },
+          });
         }
+      });
+      await lifecycle;
+      return;
+    }
+
+    if (req.method === 'shutdown') {
+      shuttingDown = true;
+      lifecycle = lifecycle.then(async () => {
+        try {
+          await Promise.allSettled([...active]);
+          if (sdk) {
+            sdk.close();
+            sdk = undefined;
+          }
+          writeLine({ jsonrpc: '2.0', id, result: { ok: true } });
+        } finally {
+          rl.close();
+        }
+      });
+      await lifecycle;
+      return;
+    }
+
+    const work = (async () => {
+      await lifecycle;
+      try {
+        let result: unknown;
+        switch (req.method) {
+          case 'ping':
+            result = { ok: true, runtime: 'agentproof-universal-bridge', version: '2.0.0' };
+            break;
         case 'issue_root_capability': {
           const s = await ensureSdk();
           const issued = s.issueRootCapability({
@@ -279,16 +330,9 @@ async function main(): Promise<void> {
           result = { entries: s.ledger.entries.slice(-limit), head: s.ledger.head() };
           break;
         }
-        case 'shutdown': {
-          if (sdk) sdk.close();
-          result = { ok: true };
-          writeLine({ jsonrpc: '2.0', id, result });
-          rl.close();
-          return;
-        }
         default:
           writeLine({ jsonrpc: '2.0', id, error: { code: -32601, message: `Unknown method: ${req.method}` } });
-          continue;
+          return;
       }
       writeLine({ jsonrpc: '2.0', id, result });
     } catch (err) {
@@ -298,8 +342,26 @@ async function main(): Promise<void> {
         error: { code: -32000, message: err instanceof Error ? err.message : String(err) },
       });
     }
-  }
-  if (sdk) sdk.close();
+    })();
+    active.add(work);
+    work.finally(() => active.delete(work));
+    await work;
+  };
+
+  await new Promise<void>(resolve => {
+    rl.on('line', line => {
+      void dispatchLine(line);
+    });
+    rl.on('close', () => {
+      void lifecycle.then(() => Promise.allSettled([...active])).finally(() => {
+        if (sdk) {
+          sdk.close();
+          sdk = undefined;
+        }
+        resolve();
+      });
+    });
+  });
 }
 
 main().catch(err => {

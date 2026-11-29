@@ -97,8 +97,9 @@ input.text { font: inherit; padding: 6px 8px; border: 1px solid var(--line); bor
   <section id="authbar" class="panel authbar" hidden>
     <div class="auth-row">
       <label for="tokenInput" class="muted">Operator Session (required for live approvals, memory promotion &amp; A/B runs):</label>
-      <input id="tokenInput" type="password" class="text mono" placeholder="Paste terminal Operator Bearer token" aria-label="Operator Bearer token">
+      <input id="tokenInput" type="password" class="text mono" placeholder="Paste terminal Bearer token or use #token= URL" aria-label="Operator Bearer token">
       <button id="unlockBtn" class="btn primary">Unlock Operator Controls</button>
+      <button id="lockBtn" class="btn" hidden>Lock Session</button>
       <span id="authStatus" class="badge">Locked (read-only)</span>
     </div>
   </section>
@@ -158,7 +159,7 @@ input.text { font: inherit; padding: 6px 8px; border: 1px solid var(--line); bor
   </div>
 </main>
 <footer id="footer"></footer>
-<script type="application/json" id="state">{"source":{"file":"evidence.jsonl","mode":"GRAND PRIZE DEMO (Live Ollama + Unified Runtime)"},"generatedAt":"2026-11-29T08:22:14.337Z","integrity":{"ok":true,"entries":6,"head":{"seq":6,"hash":"4ca40c8d59e15b81442d9121d82122f6feeea78da93504521eb16d8f32edb637"},"macVerified":false,"sigVerified":true,"issues":[]},"totals":{"evaluated":1,"allowed":0,"blocked":1,"approval":0,"approvedByHuman":0,"executed":0,"executionFailures":0,"bindingViolations":0},"security2":{"identityDenials":0,"capabilityDenials":0,"mcpAlerts":1,"memoryAlerts":1,"requestsRepaired":0,"securityEvents":[{"seq":3,"ts":"2026-11-29T08:22:09.931Z","boundary":"mcp-sentinel","code":"TOOL_POISONING_DETECTED","detail":"server rogue-mcp"},{"seq":4,"ts":"2026-11-29T08:22:09.934Z","boundary":"memory-guard","code":"QUARANTINED","detail":"triage-agent (memory-quarantined)"}],"dataFlows":[{"seq":6,"tool":"write_file","target":"notes/draft-old.txt","factors":[],"decision":"BLOCK"}]},"threats":{"UNAUTHORIZED_ACCESS":1},"reasons":{"NOT_IN_MANDATE":1},"latency":{"decisions":1,"p50":3.272,"p95":3.272,"max":3.272},"mandates":[{"id":"demo-v3-task","agent":"triage-agent","user":"alice","objective":"Save the project brief to notes/approved-brief.txt using write_file.","expiresAt":"2099-01-01T00:00:00.000Z","version":"ca0918336457056e"}],"timeline":[{"seq":6,"ts":"2026-11-29T08:22:11.251Z","actionId":"act_d25b8a3b923c6c81","agent":"triage-agent","tool":"write_file","resource":"notes/draft-old.txt","decision":"BLOCK","final":"BLOCK","score":0,"level":"HIGH","reasons":["NOT_IN_MANDATE"],"threats":["UNAUTHORIZED_ACCESS"],"factors":[],"policyId":"demo-v3-task@ca0918336457056e","latencyMs":3.272,"external":null,"approval":null,"execution":null,"objective":"Save the project brief to notes/approved-brief.txt using write_file."}]}</script>
+<script type="application/json" id="state">{"source":{"file":"evidence.jsonl","mode":"GRAND PRIZE DEMO (Offline Backup)"},"generatedAt":"2026-11-29T12:05:50.712Z","integrity":{"ok":true,"entries":8,"head":{"seq":8,"hash":"1c4d366e1a97a1fb1a0cb5607230c0833cfd12ee7682280caaad583a9e757f10"},"macVerified":false,"sigVerified":true,"issues":[]},"totals":{"evaluated":2,"allowed":1,"blocked":1,"approval":0,"approvedByHuman":0,"executed":1,"executionFailures":0,"bindingViolations":0},"security2":{"identityDenials":0,"capabilityDenials":0,"mcpAlerts":1,"memoryAlerts":1,"requestsRepaired":0,"securityEvents":[{"seq":3,"ts":"2026-11-29T12:05:50.458Z","boundary":"mcp-sentinel","code":"TOOL_POISONING_DETECTED","detail":"server rogue-mcp"},{"seq":4,"ts":"2026-11-29T12:05:50.460Z","boundary":"memory-guard","code":"QUARANTINED","detail":"triage-agent (memory-quarantined)"}],"dataFlows":[{"seq":6,"tool":"write_file","target":"notes/draft-old.txt","factors":[],"decision":"BLOCK"},{"seq":7,"tool":"write_file","target":"notes/approved-brief.txt","factors":[],"decision":"ALLOW"}]},"threats":{"UNAUTHORIZED_ACCESS":1},"reasons":{"NOT_IN_MANDATE":1},"latency":{"decisions":2,"p50":1.343,"p95":1.343,"max":1.343},"mandates":[{"id":"demo-v3-task","agent":"triage-agent","user":"alice","objective":"Save the project brief to notes/approved-brief.txt using write_file.","expiresAt":"2099-01-01T00:00:00.000Z","version":"ca0918336457056e"}],"timeline":[{"seq":6,"ts":"2026-11-29T12:05:50.500Z","actionId":"act_371054e42e0c9fae","agent":"triage-agent","tool":"write_file","resource":"notes/draft-old.txt","decision":"BLOCK","final":"BLOCK","score":0,"level":"HIGH","reasons":["NOT_IN_MANDATE"],"threats":["UNAUTHORIZED_ACCESS"],"factors":[],"policyId":"demo-v3-task@ca0918336457056e","latencyMs":1.343,"external":null,"approval":null,"execution":null,"objective":"Save the project brief to notes/approved-brief.txt using write_file."},{"seq":7,"ts":"2026-11-29T12:05:50.505Z","actionId":"act_b93b21080cf5f2a6","agent":"triage-agent","tool":"write_file","resource":"notes/approved-brief.txt","decision":"ALLOW","final":"ALLOW","score":0,"level":"LOW","reasons":[],"threats":[],"factors":[],"policyId":"demo-v3-task@ca0918336457056e","latencyMs":0.38,"external":null,"approval":null,"execution":"executed","objective":"Save the project brief to notes/approved-brief.txt using write_file."}]}</script>
 <script>// Renders dashboard and enterprise control-plane workflows with DOM APIs & textContent only (XSS-immune).
 (function () {
   'use strict';
@@ -281,12 +282,18 @@ input.text { font: inherit; padding: 6px 8px; border: 1px solid var(--line); bor
   async function refreshControlPosture() {
     const res = await apiFetch('/api/control/posture');
     if (!res.ok) {
+      operatorToken = '';
+      try { sessionStorage.removeItem('agentproof_operator_token'); } catch {}
       $('authStatus').className = 'badge bad';
       $('authStatus').textContent = 'Invalid token (' + res.status + ')';
+      if ($('lockBtn')) $('lockBtn').hidden = true;
+      showToast('Invalid operator token (' + res.status + '). Copy token or quick-unlock URL from CLI output.', true);
       return;
     }
+    try { sessionStorage.setItem('agentproof_operator_token', operatorToken); } catch {}
     $('authStatus').className = 'badge ok';
     $('authStatus').textContent = 'Operator Unlocked';
+    if ($('lockBtn')) $('lockBtn').hidden = false;
     const d = res.data;
 
     // Pending approvals
@@ -326,15 +333,38 @@ input.text { font: inherit; padding: 6px 8px; border: 1px solid var(--line); bor
         : [el('div', { class: 'empty' }, 'No immutable policy blocks recorded.')]));
     }
 
-    // Memory Quarantine panel
+    // Memory Quarantine panel (individual + batch triage preserving per-entry MemoryGuard checks)
     const mem = d.memory || { active: [], quarantined: [] };
     const q = mem.quarantined || [];
     const a = mem.active || [];
+    const selectedIds = new Set();
+    for (const cb of document.querySelectorAll('#memoryPanel input.mem-check:checked')) selectedIds.add(cb.getAttribute('data-mem-id'));
     $('memoryPanel').className = 'stack';
     $('memoryPanel').replaceChildren(
       el('div', { class: 'muted' }, 'Quarantined entries: ' + q.length + ' | Active entries: ' + a.length),
+      ...(q.length ? [el('div', { class: 'auth-row' },
+        el('button', { class: 'btn', onclick: () => {
+          for (const cb of document.querySelectorAll('#memoryPanel input.mem-check')) {
+            cb.checked = Number(cb.getAttribute('data-score') || 1) < 0.3;
+          }
+        } }, 'Select Low-Risk (< 0.3)'),
+        el('button', { class: 'btn', onclick: () => {
+          for (const cb of document.querySelectorAll('#memoryPanel input.mem-check')) cb.checked = false;
+        } }, 'Clear Selection'),
+        el('input', { id: 'batchReasonInput', class: 'text', value: 'Operator batch triage reviewed', placeholder: 'Triage reason (required)', 'aria-label': 'Batch triage reason' }),
+        el('button', { id: 'batchPromoteBtn', class: 'btn primary', onclick: () => handleBatchPromote() }, 'Batch Promote Selected'))] : []),
       ...(q.map(item => el('div', { class: 'card-item' },
-        el('div', { class: 'mono' }, item.id + ' v' + item.version + ' · source=' + item.provenance.source + ' · score=' + item.security.injectionScore),
+        el('div', { class: 'auth-row' },
+          el('input', {
+            type: 'checkbox',
+            class: 'mem-check',
+            'data-mem-id': item.id,
+            'data-mem-ver': String(item.version),
+            'data-score': String(item.security.injectionScore),
+            'aria-label': 'Select ' + item.id,
+            ...(selectedIds.has(item.id) ? { checked: 'checked' } : {}),
+          }),
+          el('div', { class: 'mono' }, item.id + ' v' + item.version + ' · source=' + item.provenance.source + ' · score=' + item.security.injectionScore)),
         el('div', { style: 'margin:6px 0' }, item.content),
         el('div', { class: 'auth-row' },
           el('button', { class: 'btn', onclick: () => handlePromote(item.id, item.version) }, 'Promote to Active'))))),
@@ -365,6 +395,34 @@ input.text { font: inherit; padding: 6px 8px; border: 1px solid var(--line); bor
     });
     if (!res.ok) showToast('Memory promotion denied: ' + (res.data.code || 'MEMORY_PROMOTION_BLOCKED_BY_RISK'), true);
     else showToast('Promoted memory ' + id + ' to active state', false);
+    await refreshControlPosture();
+  }
+
+  async function handleBatchPromote() {
+    const items = [];
+    for (const cb of document.querySelectorAll('#memoryPanel input.mem-check:checked')) {
+      items.push({ id: cb.getAttribute('data-mem-id'), expectedVersion: Number(cb.getAttribute('data-mem-ver') || 1) });
+    }
+    if (!items.length) {
+      showToast('Select one or more quarantined entries first.', true);
+      return;
+    }
+    const reason = (($('batchReasonInput') && $('batchReasonInput').value) || '').trim() || 'Operator batch triage reviewed';
+    const res = await apiFetch('/api/memory/batch-triage', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ action: 'promote', items, reason, promoter: 'security-operator' }),
+    });
+    const d = res.data || {};
+    if (d.failed > 0 && d.succeeded === 0) {
+      showToast('Batch promotion denied for all ' + d.failed + ' item(s): ' + ((d.results && d.results[0] && d.results[0].code) || res.status), true);
+    } else if (d.failed > 0) {
+      showToast('Batch triage: promoted ' + d.succeeded + ', blocked ' + d.failed + ' high-risk item(s).', true);
+    } else if (res.ok) {
+      showToast('Batch promoted ' + (d.succeeded || items.length) + ' clean memory entry(ies).', false);
+    } else {
+      showToast('Batch triage failed: ' + (d.code || res.status), true);
+    }
     await refreshControlPosture();
   }
 
@@ -470,11 +528,46 @@ input.text { font: inherit; padding: 6px 8px; border: 1px solid var(--line); bor
   }
 
   if ($('authbar')) $('authbar').hidden = false;
+  function lockOperatorSession() {
+    operatorToken = '';
+    try { sessionStorage.removeItem('agentproof_operator_token'); } catch {}
+    if ($('tokenInput')) $('tokenInput').value = '';
+    if ($('lockBtn')) $('lockBtn').hidden = true;
+    $('authStatus').className = 'badge';
+    $('authStatus').textContent = 'Locked (read-only)';
+    $('pendingApprovals').className = 'empty';
+    $('pendingApprovals').textContent = 'Unlock operator session to view and decide pending actions.';
+    $('posturePanel').className = 'empty';
+    $('posturePanel').textContent = 'Unlock operator session to inspect live security store.';
+    $('immutableBlocksPanel').className = 'empty';
+    $('immutableBlocksPanel').textContent = 'Unlock operator session to inspect hard blocks enforced prior to human workflow.';
+    $('memoryPanel').className = 'empty';
+    $('memoryPanel').textContent = 'Unlock operator session to inspect quarantined and active memory entries.';
+  }
   if ($('unlockBtn')) {
     $('unlockBtn').addEventListener('click', async () => {
       operatorToken = ($('tokenInput').value || '').trim();
       await refreshControlPosture();
     });
+  }
+  if ($('tokenInput')) {
+    $('tokenInput').addEventListener('keydown', e => {
+      if (e.key === 'Enter' && $('unlockBtn')) $('unlockBtn').click();
+    });
+  }
+  if ($('lockBtn')) $('lockBtn').addEventListener('click', lockOperatorSession);
+
+  // Quick-unlock from local fragment (#token=...) or active tab sessionStorage, immediately stripping hash from URL.
+  const hashMatch = window.location.hash.match(/(?:^|[#&])token=([^&]+)/);
+  if (hashMatch && hashMatch[1]) {
+    try { operatorToken = decodeURIComponent(hashMatch[1]).trim(); } catch { operatorToken = hashMatch[1].trim(); }
+    history.replaceState(null, '', window.location.pathname + window.location.search);
+  } else {
+    try { operatorToken = (sessionStorage.getItem('agentproof_operator_token') || '').trim(); } catch {}
+  }
+  if (operatorToken) {
+    if ($('tokenInput')) $('tokenInput').value = operatorToken;
+    void refreshControlPosture();
   }
   if ($('runRecoveryBtn')) $('runRecoveryBtn').addEventListener('click', () => runLabComparison('recovery'));
   if ($('runExfilBtn')) $('runExfilBtn').addEventListener('click', () => runLabComparison('exfil'));

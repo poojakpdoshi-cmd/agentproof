@@ -137,6 +137,24 @@ export function startDashboardServer(options: {
             return sendJson(409, { ok: false, code: err instanceof Error ? err.message : 'ROLLBACK_FAILED' });
           }
         }
+        if (path === '/api/memory/batch-triage') {
+          try {
+            const items = Array.isArray(body.items) ? body.items : [];
+            const batch = control.batchTriageMemory({
+              action: body.action === 'rollback' ? 'rollback' : body.action === 'promote' ? 'promote' : ('invalid' as 'promote'),
+              items: items.map(it => ({
+                id: String((it as Record<string, unknown>)?.id ?? ''),
+                expectedVersion: typeof (it as Record<string, unknown>)?.expectedVersion === 'number' ? Number((it as Record<string, unknown>).expectedVersion) : undefined,
+                targetVersion: typeof (it as Record<string, unknown>)?.targetVersion === 'number' ? Number((it as Record<string, unknown>).targetVersion) : undefined,
+              })),
+              reason: String(body.reason ?? ''),
+              promoter: String(body.promoter ?? ''),
+            });
+            return sendJson(batch.succeeded > 0 || batch.failed === 0 ? 200 : 409, batch);
+          } catch (err) {
+            return sendJson(400, { ok: false, code: err instanceof Error ? err.message : 'BATCH_TRIAGE_FAILED' });
+          }
+        }
         if (path === '/api/demo/run-comparison') {
           const scenario = body.scenario === 'exfil' ? 'exfil' : 'recovery';
           const out = await control.runComparison(scenario);
@@ -203,5 +221,6 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
     const srv = await startDashboardServer({ evidenceFile: evidence, stateFile, port, mode, ledgerKey: key, ed25519PublicKey, anchor });
     process.stdout.write(`AgentProof control plane: ${srv.url} (evidence: ${evidence})\n`);
     process.stdout.write(`Operator Bearer token: ${srv.operatorToken}\n`);
+    process.stdout.write(`Quick-unlock loopback URL (token stays local in fragment): ${srv.url}#token=${srv.operatorToken}\n`);
   }
 }

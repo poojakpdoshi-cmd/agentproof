@@ -222,6 +222,66 @@ export class DashboardControlPlane {
     return rolled;
   }
 
+  batchTriageMemory(input: {
+    action: 'promote' | 'rollback';
+    items: Array<{ id: string; expectedVersion?: number; targetVersion?: number }>;
+    reason: string;
+    promoter: string;
+  }): {
+    ok: boolean;
+    action: 'promote' | 'rollback';
+    succeeded: number;
+    failed: number;
+    results: Array<{ id: string; ok: boolean; code?: string; version?: number; status?: string }>;
+  } {
+    if (input.action !== 'promote' && input.action !== 'rollback') {
+      throw new Error('INVALID_BATCH_ACTION');
+    }
+    if (!input.promoter || !/^[A-Za-z0-9._:@/-]{1,128}$/.test(input.promoter)) {
+      throw new Error('INVALID_PROMOTER');
+    }
+    if (!input.reason || typeof input.reason !== 'string' || !input.reason.trim()) {
+      throw new Error('REASON_REQUIRED');
+    }
+    if (!Array.isArray(input.items) || input.items.length === 0 || input.items.length > 50) {
+      throw new Error('INVALID_BATCH_ITEMS');
+    }
+    const reason = input.reason.trim().slice(0, 256);
+    const results: Array<{ id: string; ok: boolean; code?: string; version?: number; status?: string }> = [];
+    let succeeded = 0;
+    let failed = 0;
+    for (const item of input.items) {
+      const id = String(item?.id ?? '');
+      try {
+        if (input.action === 'promote') {
+          // Batch promotions NEVER set overrideRisk=true: each entry is checked individually by MemoryGuard.
+          const promoted = this.promoteMemory({
+            id,
+            expectedVersion: Number(item?.expectedVersion ?? 1),
+            reason,
+            promoter: input.promoter,
+            overrideRisk: false,
+          });
+          succeeded += 1;
+          results.push({ id, ok: true, version: promoted.version, status: promoted.status });
+        } else {
+          const rolled = this.rollbackMemory({
+            id,
+            targetVersion: Number(item?.targetVersion ?? 1),
+            reason,
+            promoter: input.promoter,
+          });
+          succeeded += 1;
+          results.push({ id, ok: true, version: rolled.version, status: rolled.status });
+        }
+      } catch (err) {
+        failed += 1;
+        results.push({ id, ok: false, code: err instanceof Error ? err.message : 'TRIAGE_FAILED' });
+      }
+    }
+    return { ok: failed === 0, action: input.action, succeeded, failed, results };
+  }
+
   securityPosture() {
     const mem = this.memoryPosture();
     const s = this.summaryState();

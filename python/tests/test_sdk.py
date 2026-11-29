@@ -262,6 +262,72 @@ class AgentProofPythonSdkTests(unittest.TestCase):
         with self.assertRaises(FileNotFoundError):
             AgentProofClient.connect(bridge_path=Path(tmpdir) / "does-not-exist.ts")
 
+    def test_pipelined_concurrency_timeout_and_crash_recovery(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            state_db = os.path.join(tmpdir, "conc2.sqlite")
+            mandate = {
+                "id": "py-conc2",
+                "subject": {"agent": "py-conc-agent", "user": "alice"},
+                "objective": "Read notes/",
+                "expiresAt": "2099-01-01T00:00:00Z",
+                "allow": [{"tools": ["read_file"], "resources": ["notes/"]}],
+                "thresholds": {"approval": 25, "block": 50},
+            }
+            with AgentProofClient.connect(
+                state_file=state_db,
+                bridge_path=ROOT / "src" / "runtime-bridge.ts",
+                tenant="acme",
+                session="conc-s2",
+                agents=["py-conc-agent"],
+            ) as ap:
+                cap = ap.issue_root_capability(
+                    agent="py-conc-agent",
+                    task_id="conc-t2",
+                    objective=mandate["objective"],
+                    caveats={"tools": ["read_file"], "resourcePrefixes": ["notes/"], "maxSensitivity": "public", "ttlSeconds": 300},
+                )
+                rt = ap.create_runtime(mandate=mandate, task_id="conc-t2")
+
+                def worker(idx: int) -> str:
+                    token = ap.issue_step_credential(subject="py-conc-agent", task_id="conc-t2", scopes=["tool:read_file"])["token"]
+                    res = ap.authorize(
+                        runtime_id=rt,
+                        credential=token,
+                        capability_token=cap["token"],
+                        tool="read_file",
+                        arguments={"path": f"notes/item-{idx}.txt"},
+                    )
+                    return f"{idx}:{res.action_id}"
+
+                with concurrent.futures.ThreadPoolExecutor(max_workers=12) as pool:
+                    results = list(pool.map(worker, range(36)))
+                self.assertEqual(len(results), 36)
+                self.assertEqual(len({r.split(":", 1)[1] for r in results}), 36)
+                self.assertTrue(ap.verify_ledger()["sigVerified"])
+
+                # Mid-session bridge crash wakes callers quickly instead of deadlocking
+                ap._proc.kill()
+                ap._proc.wait(timeout=2.0)
+                with self.assertRaises(AgentProofRpcError):
+                    ap.call("ping")
+
+            # Real RPC timeout enforcement on a stalling stub bridge
+            slow_bridge = Path(tmpdir) / "slow-bridge.mjs"
+            slow_bridge.write_text(
+                "import { createInterface } from 'node:readline';\n"
+                "const rl = createInterface({ input: process.stdin });\n"
+                "rl.on('line', (line) => {\n"
+                "  const req = JSON.parse(line);\n"
+                "  if (req.method === 'shutdown') { console.log(JSON.stringify({ jsonrpc: '2.0', id: req.id, result: { ok: true } })); rl.close(); return; }\n"
+                "  setTimeout(() => console.log(JSON.stringify({ jsonrpc: '2.0', id: req.id, result: { pong: true } })), 400);\n"
+                "});\n",
+                encoding="utf-8",
+            )
+            with AgentProofClient(bridge_path=slow_bridge, timeout_seconds=0.05) as slow_client:
+                with self.assertRaises(AgentProofRpcError) as timeout_ctx:
+                    slow_client.call("ping")
+                self.assertIn("timed out", str(timeout_ctx.exception).lower())
+
 
 if __name__ == "__main__":
     unittest.main()
