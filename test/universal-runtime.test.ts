@@ -307,4 +307,13 @@ test('Firewall allows clean explicitly declassified destination while still gati
     context: [{ source: 'user', text: 'Send update to dr.chen@hospital.test' }],
   });
   assert.equal(secretVerdict.decision, 'BLOCK');
+
+  // Base64-encoded underscore Stripe secret in explicitly declassified email is still BLOCKED
+  const encodedStripe = Buffer.from('sk_live_treasury_leak_token_99887766').toString('base64');
+  const encodedSecretVerdict = fw.evaluate({
+    agent: 'bot', mandate: 'm-declass', session: 's-clean',
+    action: { tool: 'send_email', arguments: { to: 'dr.chen@hospital.test', subject: 'Report', body: `Ref: ${encodedStripe}` } },
+    context: [{ source: 'user', text: 'Send update to dr.chen@hospital.test' }],
+  });
+  assert.equal(encodedSecretVerdict.decision, 'BLOCK');
 });

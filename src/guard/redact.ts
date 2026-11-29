@@ -17,7 +17,7 @@ const DETECTORS: Array<{ type: string; pattern: RegExp; accept?: (match: string)
   { type: 'aws-access-key', pattern: /\b(?:AKIA|ASIA)[A-Z0-9]{16}\b/g },
   { type: 'github-token', pattern: /\b(?:gh[pousr]_[A-Za-z0-9]{36,255}|github_pat_[A-Za-z0-9_]{22,255})\b/g },
   { type: 'slack-token', pattern: /\bxox[abprs]-[A-Za-z0-9-]{10,200}/g },
-  { type: 'stripe-key', pattern: /\b[rs]k_(?:live|test)_[A-Za-z0-9]{16,200}\b/g },
+  { type: 'stripe-key', pattern: /\b[rs]k_(?:live|test)_[A-Za-z0-9_-]{16,200}\b/g },
   { type: 'api-key', pattern: /\bsk-(?:proj-|ant-)?[A-Za-z0-9_-]{20,200}/g },
   { type: 'google-api-key', pattern: /\bAIza[0-9A-Za-z_-]{35}\b/g },
   { type: 'jwt', pattern: /\beyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}/g },
