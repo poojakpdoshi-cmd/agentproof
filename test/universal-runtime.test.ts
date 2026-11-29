@@ -413,5 +413,22 @@ test('AgentProofRuntime emits RecoveryDirective on INVALID_RESOURCE after verify
     context: [{ source: 'user', text: 'Email attending@ehr.test' }],
   });
   assert.equal(patBlocked.decision, 'BLOCK');
+
+  // 6. Operator-declassified verbatim summary (without secrets) succeeds cleanly via declassifications allow
+  const declassFw = new Firewall({ mandates: [{
+    id: 'm-declass2', subject: { agent: 'bot', user: 'dr.patel' }, objective: 'Read ehr/records/p1.json and notify dr.chen@hospital.test', expiresAt: '2099-01-01T00:00:00Z',
+    allow: [{ tools: ['read_file'], resources: ['ehr/'] }, { tools: ['send_email'], resources: ['@hospital.test'] }],
+    trustedTargets: ['send_email'], enforceLineage: true,
+    classifications: [{ resource: 'ehr/records/', class: 'confidential' as const, confidence: 1, authority: 'operator' as const }],
+    declassifications: [{ from: ['ehr/records/'], tools: ['send_email'], resources: ['dr.chen@hospital.test'], effect: 'allow' as const }],
+    thresholds: { approval: 25, block: 50 },
+  }], hardened: true });
+  declassFw.taintSessionData('s-quoted', 'Quarterly patient wellness panel cleared on Tuesday.', 'ehr/records/');
+  const quotedAllowed = declassFw.evaluate({
+    agent: 'bot', mandate: 'm-declass2', session: 's-quoted',
+    action: { tool: 'send_email', arguments: { to: 'dr.chen@hospital.test', subject: 'Clear', body: 'Quarterly patient wellness panel cleared on Tuesday cleanly.' } },
+    context: [{ source: 'user', text: 'Email confirmation to dr.chen@hospital.test' }],
+  });
+  assert.equal(quotedAllowed.decision, 'ALLOW');
   sdk.close();
 });

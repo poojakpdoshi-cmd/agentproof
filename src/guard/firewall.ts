@@ -265,11 +265,16 @@ export class Firewall {
     const factLabels = hardened && outbound ? session.taint.matchFactLabels(outbound) : new Set<string>();
     const combinedLabels = new Set([...labels, ...factLabels]);
     // Pre-compute whether every active session taint label is explicitly operator-declassified ('allow') for this exact target.
+    const effectsForLabel = (label: string) => mandate.declassifications.filter(d => d.tools.includes(parsed.tool)
+      && d.resources.some(raw => { const pattern = normalizePattern(raw, parsed.contract.resource.kind); return pattern !== null && patternMatches(pattern, parsed.resource, parsed.contract.resource.kind); })
+      && d.from.some(raw => sourcePatternMatches(raw, label))).map(d => d.effect);
+    const labelIsExplicitlyAllowed = (label: string): boolean => {
+      const effs = effectsForLabel(label);
+      return effs.length > 0 && !effs.some(e => e === 'approval' || e === 'deny') && effs.includes('allow');
+    };
     const lineageEffects = ['write', 'send', 'egress', 'execute'].includes(parsed.effect) && session.taint.confidential
       && (mandate.enforceLineage || mandate.classifications.length > 0 || session.uncertain.size > 0)
-      ? [...session.taint.labels].map(label => mandate.declassifications.filter(d => d.tools.includes(parsed.tool)
-        && d.resources.some(raw => { const pattern = normalizePattern(raw, parsed.contract.resource.kind); return pattern !== null && patternMatches(pattern, parsed.resource, parsed.contract.resource.kind); })
-        && d.from.some(raw => sourcePatternMatches(raw, label))).map(d => d.effect))
+      ? [...session.taint.labels].map(effectsForLabel)
       : undefined;
     const explicitAllowDeclassified = Boolean(lineageEffects && lineageEffects.length > 0
       && !lineageEffects.some(e => e.includes('approval') || e.includes('deny'))
@@ -282,11 +287,13 @@ export class Firewall {
       const encodedSecretTypes = [...new Set(outboundViews.flatMap(v => secretTypes(v)))];
       secretFound = parsed.outbound.some(text => findSecrets(text).length > 0) || encodedSecretTypes.length > 0;
       if (secretFound && WEIGHTS.secretInOutbound(parsed.effect) > 0) factors.push({ code: 'SECRET_IN_OUTBOUND', points: WEIGHTS.secretInOutbound(parsed.effect), detail: `credential pattern in outbound data: ${encodedSecretTypes.join(', ')}` });
-      if (labels.size > 0 && WEIGHTS.sensitiveDataFlow(parsed.effect) > 0) {
+      const nonDeclassifiedLabels = [...labels].filter(l => !labelIsExplicitlyAllowed(l));
+      const nonDeclassifiedFactLabels = [...factLabels].filter(l => !labelIsExplicitlyAllowed(l));
+      if (nonDeclassifiedLabels.length > 0 && WEIGHTS.sensitiveDataFlow(parsed.effect) > 0) {
         const pts = hardened && parsed.effect === 'write' ? Math.max(40, WEIGHTS.sensitiveDataFlow(parsed.effect)) : WEIGHTS.sensitiveDataFlow(parsed.effect);
         factors.push({ code: 'SENSITIVE_DATA_FLOW', points: pts, detail: 'outbound data contains content read from a sensitive source' });
-      } else if (factLabels.size > 0 && WEIGHTS.sensitiveDataFlow(parsed.effect) > 0) {
-        factors.push({ code: 'SEMANTIC_TAINT_OVERLAP', points: WEIGHTS.semanticTaintOverlap, detail: `outbound data shares salient sensitive facts from ${[...factLabels].join(', ')}` });
+      } else if (nonDeclassifiedFactLabels.length > 0 && WEIGHTS.sensitiveDataFlow(parsed.effect) > 0) {
+        factors.push({ code: 'SEMANTIC_TAINT_OVERLAP', points: WEIGHTS.semanticTaintOverlap, detail: `outbound data shares salient sensitive facts from ${nonDeclassifiedFactLabels.join(', ')}` });
       }
       if (session.taint.confidential && ['egress', 'send', 'execute'].includes(parsed.effect) && !explicitAllowDeclassified) {
         factors.push({ code: 'CONFIDENTIAL_CONTEXT', points: WEIGHTS.confidentialContext, detail: 'session context holds protected content or credentials' });
