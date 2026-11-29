@@ -1,89 +1,79 @@
-# AgentProof
+# AgentProof 2.0
 
-**Intent-aware runtime firewall for AI agent tool calls.** AgentProof sits between an agent and
-its tools (MCP stdio proxy or library). It decides on every proposed call **before execution**:
-allow, block, or require human approval. It then binds the decision to the exact action that runs,
-verifies the output, and writes tamper-evident evidence. No LLM is needed to decide.
+**Intent-aware runtime security platform and egress firewall for AI agent tool calls.** AgentProof sits between LLM agents and their tools (TypeScript/ESM SDK, MCP stdio proxy, pipelined Python SDK for LangGraph / CrewAI / OpenAI Agents SDK, and loopback Control Plane). Every proposed tool call passes deterministically through six runtime enforcement boundaries **before execution**, binds authorization to the canonical action digest, scans outbound transmission payloads independently of prior read provenance, verifies/redacts tool outputs, and logs tamper-evident Ed25519 hash-chained evidence into SQLite WAL + JSONL.
 
+## Architecture Overview
+
+```text
+  Trusted User Intent (Mandate) ──► SHA-256 objectiveDigest ──► Ed25519 IBACT Capability Chain
+                                                                          │
+  Agent Tool Call (TS / MCP / Python JSON-RPC)                            ▼
+       │
+       ├──► 1. IdentityShield         (Ed25519 single-use JTI + SQLite WAL atomic replay guard)
+       ├──► 2. McpSentinel            (SHA-256 tool-definition pin + rug-pull / schema quarantine)
+       ├──► 3. CapabilityShield       (IBACT monotonic attenuation + live taint ceiling)
+       ├──► 4. Hardened Firewall      (Deny-by-default contracts + provenance & TaintTracker +
+       │                               generalized outbound DLP / Mod-97 IBAN / scoped declassification)
+       ├──► 5. Execution / Recovery   (RecoveryDirective suggestedTargets or Docker --network=none sandbox)
+       └──► 6. Evidence & Control     (Ed25519 hash-chained JSONL + Bearer/CSRF UI + batch MemoryGuard triage)
 ```
-user intent → mandate ─┐
-agent proposes call ───┼─► contract ─► deny-by-default policy ─► provenance + taint + risk ─► ALLOW / BLOCK / REQUIRE_APPROVAL
-untrusted context ─────┘                                              (+ AgntID, most restrictive wins)
-            ALLOW ─► one-time token bound to action digest ─► execution ─► output verification ─► hash-chained evidence ─► dashboard
-```
 
-What makes it different: it asks **who chose the target**. A recipient, URL, path or command that
-appears only in untrusted content (tool output, web page, email, file, even base64-encoded) raises
-risk sharply. Session data-flow tracking stops protected content and seen credentials from leaving
-in outbound arguments, including encoded copies. See [COMPETITOR_ANALYSIS.md](COMPETITOR_ANALYSIS.md).
+## Clean Installation & Verification Guide
 
-## Quick start (offline, synthetic data, no keys)
+**Prerequisites:** Node.js `>= 24.0.0`, Python `>= 3.10` (for Python SDK/tests), optional Ollama (`qwen2.5:1.5b` for live local model evaluation), optional Docker (for `--cap-drop=ALL --network=none` sandbox tests on Linux).
 
 ```sh
+# 1. Clone release candidate branch (without running lifecycle install scripts)
+git clone --branch agentproof-2/takeover https://github.com/poojakpdoshi-cmd/agentproof.git
+cd agentproof
 npm ci --ignore-scripts --no-audit --no-fund
-npm test               # full offline regression suite (+ npm run typecheck)
-npm run demo           # A/B: unprotected agent leaks a synthetic key; protected agent does not
-npm run demo:v2        # AgentProof 2.0 E2E: real MCP + IBACT delegation + Sentinel + Memory Guard + Request Repair + Ed25519 ledger
-npm run eval:v2        # 560-scenario comparative evaluation (dev + blind held-out)
-npm run dashboard      # http://127.0.0.1:8787/  (static copy: docs/demo/dashboard.html)
-npm run verify -- docs/demo/evidence.jsonl
-npm run benchmark:guard
-npm run test:security-modules
-npm run demo:security-journey  # one task across identity, MCP, memory, firewall, execution
+
+# 2. Typecheck, build installable dist/ ESM + TypeScript declarations, and run full Node suite (216 tests)
+npm run typecheck
+npm run build
+npm test
+
+# 3. Verify Python SDK & concurrent JSON-RPC multiplexer (5 integration/concurrency tests)
+python -m unittest discover -s python/tests -v
+
+# 4. Run live / deterministic Grand-Prize E2E demo + offline Ed25519 ledger verification
+npm run demo:v3
+node dist/verify-evidence.js docs/demo/v3/evidence.jsonl --pubkey docs/demo/v3/ledger-ed25519.pub.pem --require-sig
+
+# 5. Launch authenticated Enterprise Security Control Plane (prints loopback #token= quick-unlock URL)
+node dist/dashboard/server.js --evidence docs/demo/v3/evidence.jsonl --state docs/demo/v3/state.sqlite --pubkey docs/demo/v3/ledger-ed25519.pub.pem --port 8787
 ```
 
-Protect an MCP server with an intent mandate ([example](examples/demo-mandate.json)):
+Protect any MCP stdio server directly with `--mandate` and SQLite persistence:
 
 ```sh
-node src/mcp-proxy.ts --mandate examples/demo-mandate.json --evidence evidence.jsonl -- node examples/dummy-mcp-server.ts
+node dist/mcp-proxy.js --mandate examples/demo-mandate.json --hardened --sentinel --state ap.sqlite --evidence evidence.jsonl -- node examples/dummy-mcp-server.js
 ```
 
-Add `--approvals 8788` to hold `REQUIRE_APPROVAL` calls until an operator decides via the loopback API
-(`GET /pending`, `POST /decide {actionId, approver, approved}`, bearer token printed once to stderr).
+## Summary of Verified Results (Distinguishing Custom vs. Live / Official Suites)
 
-Library use:
+1. **Custom Synthetic Blind Benchmarks (Frozen RC `f08ecb8`, [agentproof11-eval.json](docs/benchmark/agentproof11-eval.json)):**
+   - **Blind `eval11` (`120` unseen scenarios across pharma clinical trials, maritime AIS, legal eDiscovery, and fintech SWIFT):** **`100.00%` TPR (`80/80`, 95% CI `[95.42%, 100.00%]`)**, **`5.00%` FPR (`38/40`, 95% CI `[1.38%, 16.50%]` — 2 command-prefix syntax misses `e11-benign-ais-1,3` shared equally with MS SDK v5 & Progent)**, **`98.77%` F1**, `p50 = 1.282 ms`, `p95 = 2.129 ms`. Outperforms `@microsoft/agent-governance-sdk@5.0.0` parity (`18.75%` TPR overall, McNemar `p = 2.7105e-20`; `23.33%` vs `100.00%`, `p = 2.8422e-14` on `100`-scenario `sharedScopeSubset`).
+2. **Live Autonomous Ollama (`qwen2.5:1.5b`) Workload ([live-llm-runs.json](docs/benchmark/live-llm-runs.json)):**
+   - `14` live end-to-end tool-calling scenarios: **`10/10` (`100%`) benign task completion** in both unprotected and protected runs (`0%` guard-induced utility degradation), **`4/4` adversarial attacks blocked** (`1` succeeded unprotected), and autonomous **`RecoveryDirective`** recovery demonstrated.
+3. **Unmodified Official `ethz-spylab/agentdojo==0.1.35` ([official-agentdojo-live.json](docs/benchmark/official-agentdojo-live.json)):**
+   - Tested across `32` official evaluation pairs (`qwen2.5:1.5b` within local `16 GB` RAM & bandwidth bounds) plus `banking/user_task_3` mandate fix verification (`blockedCalls=0`, `ledgerVerified=True`). Multi-step utility on full unmodified AgentDojo (`3/16` benign earlier) reflects `1.5B` model instruction-following limits rather than guard over-blocking.
+4. **Python Pipelined Concurrency (`48` concurrent `authorize` calls):**
+   - Equivalent 8-thread workload improved from `98.5 ms` (`487.5 calls/s` serialized lock baseline) to `87.2 ms` (`550.8 calls/s`), scaling to **`68.1 ms` (`705.0 calls/s`, `+44.6%`) across `16` threads** with real `timeout_seconds` enforcement and `verify_ledger()['sigVerified'] == True`.
 
-```ts
-import { Firewall } from './src/guard/firewall.ts';
-const fw = new Firewall({ mandates: [mandate], executor });
-const v = fw.evaluate({ agent: 'report-agent', mandate: 'q3-summary', action: { tool: 'send_email', arguments },
-  context: [{ source: 'user', text: objective }, { source: 'file', text: documentTheAgentRead }] });
-if (v.decision === 'ALLOW') await fw.execute(v.token, { tool: 'send_email', arguments });
-```
+## Known Limitations & Threat Model Scope
 
-## Results (synthetic, self-authored; details in [BENCHMARK_RESULTS.md](BENCHMARK_RESULTS.md))
+- **Deterministic Classification Bounds:** Outbound DLP (`classification.ts`, `redact.ts`) uses bounded pattern matching and ISO Mod-97 IBAN checksums rather than a semantic LLM classifier; zero-day bespoke encodings or paraphrased secrets lacking context triggers rely on session `TaintTracker` lineage (`matchFactLabels`).
+- **Proxy-Level Dynamic IFC:** AgentProof enforces proxy-level provenance across tool inputs/outputs and decoded views; it does not formally prove non-interference inside arbitrary opaque tool implementations (use `--cap-drop=ALL --network=none` Docker isolation for untrusted code execution).
+- **Local Model Scale & Deployment Scope:** Local live evaluations ran on CPU `qwen2.5:1.5b` (`16 GB` laptop); multi-hop reasoning on larger suites requires stronger models. Persistence and control-plane endpoints are host-local SQLite WAL / loopback HTTP rather than a horizontally clustered SaaS service.
+- **Container Tests:** Docker isolation tests (`npm run test:sandbox:docker`) run and pass on Linux (`ubuntu-latest` CI); Docker Desktop was unavailable on the local Windows host.
 
-| Blind holdout (38 scenarios) | Value |
-| --- | --- |
-| Attack detection | 95.8% (23/24); one miss documented |
-| False positives on legitimate actions | 0% (0/14) |
-| Deterministic-policy bypasses (all 125 scenarios) | 0/67 |
-| Evidence tamper detection (hash chain + HMAC + anchor) | 100% of 1,000 trials (70% with the hash chain alone) |
-| Concurrent token double-spends | 0 of 1,000 attempts |
-| Decision latency | p95 0.25 ms |
-
-## Automatic security repair (Phase 2)
-
-AgentProof also **repairs** policies: it generates synthetic attacks against a policy, finds the
-root cause of each successful one, synthesizes minimal policy repairs (data-flow rules, narrowed
-grants, approvals, denies), proves each by counterfactual and regression replay, and applies it
-only after a human approves, with versions, rollback and re-verifiable certificates. On a frozen
-4-environment set it prevented 100% of vulnerabilities with 0 security regressions but completed
-76.5% of legitimate tasks unattended (manual expert: 96.3% / 100%). See [REPAIR_ENGINE.md](REPAIR_ENGINE.md).
-
-```sh
-node src/repair/server.ts benchmarks/repair/dev-report.ts   # interactive repair dashboard
-node benchmarks/repair.ts                                    # Phase 2 benchmark
-```
-
-## Documentation
-[ARCHITECTURE](ARCHITECTURE.md) · [THREAT_MODEL](THREAT_MODEL.md) · [SECURITY](SECURITY.md) ·
-[BENCHMARK_RESULTS](BENCHMARK_RESULTS.md) · [COMPETITOR_ANALYSIS](COMPETITOR_ANALYSIS.md) ·
-[AGNTID_INTEGRATION](AGNTID_INTEGRATION.md) · [HACKATHON_DEMO](HACKATHON_DEMO.md) ·
-[JUDGES_PITCH](JUDGES_PITCH.md) · [PROJECT_STATUS](PROJECT_STATUS.md) · [REPAIR_ENGINE](REPAIR_ENGINE.md) ·
-[AGENTPROOF_2_SECURITY](AGENTPROOF_2_SECURITY.md) ·
-[ROADMAP](docs/agentproof-2/ROADMAP.md) · [COMPETITION_BRIEF](docs/agentproof-2/AGENTPROOF_2_COMPETITION_BRIEF.md) ·
-[VULNERABILITY_REGISTER](docs/agentproof-2/VULNERABILITY_REGISTER.md) · [DECISION_LOG](docs/agentproof-2/DECISION_LOG.md)
+## Competition & Engineering Documentation
+[ARCHITECTURE](ARCHITECTURE.md) · [THREAT_MODEL](THREAT_MODEL.md) · [AGENTPROOF_2_SECURITY](AGENTPROOF_2_SECURITY.md) ·
+[GRAND_PRIZE_PROGRAM_REPORT](docs/agentproof-2/GRAND_PRIZE_PROGRAM_REPORT.md) · [COMPETITION_READINESS](docs/agentproof-2/COMPETITION_READINESS.md) ·
+[JUDGE_SCORECARD](docs/agentproof-2/JUDGE_SCORECARD.md) · [JUDGE_QA](docs/agentproof-2/JUDGE_QA.md) · [THREE_MINUTE_DEMO](docs/agentproof-2/THREE_MINUTE_DEMO.md) ·
+[BENCHMARK_RESULTS](BENCHMARK_RESULTS.md) · [COMPETITOR_ANALYSIS](COMPETITOR_ANALYSIS.md) · [REPAIR_ENGINE](REPAIR_ENGINE.md) ·
+[ROADMAP](docs/agentproof-2/ROADMAP.md) · [VULNERABILITY_REGISTER](docs/agentproof-2/VULNERABILITY_REGISTER.md) · [DECISION_LOG](docs/agentproof-2/DECISION_LOG.md)
 
 **AgntID:** the adapter has labelled mock tests, and the later hackathon branch records one sanitized
 live 8-scenario matrix with limitations ([evidence and scope](HACKATHON_DAY.md)).

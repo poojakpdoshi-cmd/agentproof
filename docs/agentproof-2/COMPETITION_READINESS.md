@@ -1,27 +1,29 @@
-# AgentProof 2.0 — Competition Readiness Checklist
+# AgentProof 2.0 — Consolidated Competition Readiness Report
 
-## 1. Release Gate Summary (Frozen Cycle 2 Engine `4aa2aff`)
+## 1. Final Release Gate Summary (Frozen Engine RC `f08ecb8` on `agentproof-2/takeover`)
 
 | Requirement | Status | Verification Evidence |
 | --- | --- | --- |
-| Zero unresolved Critical/High/Medium vulnerabilities from Cycle 1 & Cycle 2 audits | **READY** | All `C1-*` and `C2-01..C2-05` fixes implemented in `4aa2aff` & covered by `test/cycle1-security-fixes.test.ts` |
-| Full automated test suite passes locally & cross-platform | **READY** | `204/204` tests pass cleanly (`npm run typecheck; npm test`), CI `ubuntu-latest` + `windows-latest` green |
-| Real Linux Docker container sandbox verified (`--cap-drop=ALL`, `--network=none`) | **READY** | Verified in `ubuntu-latest` CI (`npm run test:sandbox:docker` passed on runs `46223819559` & `46224093759`, re-verified on final push) |
-| Uncontaminated blind benchmark executed uniformly on frozen engine (`4aa2aff`) | **READY** | `eval3` (`autoRepairSecrets: false`): `95.38% (124/130)` TPR, `0.00% (0/60)` FPR, McNemar `p <= 9.22e-19` |
-| External published SDK comparison (`@microsoft/agent-governance-sdk@5.0.0`) | **READY** | Head-to-head with rich `PolicyEngine.loadPolicy` + `McpSecurityScanner` + `ContextPoisoningDetector`: `95.38%` (0% FPR) vs `46.92%` (3.33% FPR) |
-| Live offline demo + signed Ed25519 ledger + interactive dashboard | **READY** | `node demo/agentproof2-demo.ts --out docs/demo/v2` emits `13` verified entries & live boundary counters |
-| Clean install from fresh repository checkout | **READY** | Fresh temp clone + `npm ci --ignore-scripts` + `npm run typecheck` + `demo:v2` + SDK/Cycle tests (`exit 0`) |
-| Exact doc-to-JSON consistency & honest caveats | **READY** | `6/130` misses (`4` Step-1 blocked + `E3-O1`/`E3-O2`), Ollama unreachability, and local proxy bounds transparently reported |
+| Generalized outbound DLP across `send`, `egress`, `execute` & custom contracts (closing `eval10` misses) | **READY** | `src/guard/firewall.ts`, `src/guard/classification.ts` (Mod-97 IBAN + recovery seeds + multilingual DLP), `src/guard/risk.ts` (`SENSITIVE_DATA_IN_OUTBOUND`) + regression suite in `test/universal-runtime.test.ts` |
+| Full Node, Python & build verification locally and in cross-platform CI | **READY** | `216/216` Node tests, `5/5` Python SDK tests, `tsc -p .` + `tsc -p tsconfig.build.json` passing; CI verified on `ubuntu-latest` + `windows-latest` |
+| Linux Docker sandbox verification (`--cap-drop=ALL`, `--network=none`) | **CI-ONLY (PASS)** | Verified on GitHub Actions `ubuntu-latest` CI (`Verify Docker isolation backend`); Docker CLI not installed on local Windows host |
+| Fresh uncontaminated blind evaluation strictly post-freeze (`eval11` on `f08ecb8`, `eval2..eval10` preserved) | **READY** | `benchmarks/eval11/run-eval.ts` -> `docs/benchmark/agentproof11-eval.json`: `80/80` (`100.00%` TPR), `38/40` (`5.00%` FPR — 2 shared exact command misses), `98.77%` F1, `p95 = 2.129 ms`, McNemar `p = 2.7105e-20` vs MS SDK v5 |
+| Pipelined Python concurrency (`agentproof==2.0.0`) | **READY** | Equivalent 48-call `authorize` benchmark: `8` threads `98.5 ms (487.5 calls/s)` -> `87.2 ms (550.8 calls/s)`, `16` threads `68.1 ms (705.0 calls/s)` with `timeout_seconds` & crash EOF wakeup |
+| Authenticated enterprise control plane & batch MemoryGuard triage | **READY** | Loopback `#token=` quick-unlock (`Referrer-Policy: no-referrer`, `history.replaceState`), `Lock Session`, `POST /api/memory/batch-triage` (`overrideRisk: false`), Puppeteer Chrome desktop/mobile verified |
+| Live Ollama (`qwen2.5:1.5b`) & unmodified AgentDojo evaluation | **READY** | `demo:v3` ran `LIVE_OLLAMA` (`sigVerified: true`), `live-llm-runs.json` `10/10` benign + `4/4` attacks blocked (`RecoveryDirective` proven); `banking/user_task_3` `blockedCalls=0` with `1.5B` scale limits documented honestly |
+| Branch discipline & competition compliance | **READY** | Held strictly on `agentproof-2/takeover` (no `main` merge, no npm/PyPI publish, no hackathon registration/submission; Apart Research period restrictions preserved) |
 
-## 2. Reproducible Verification Commands for Judges
+## 2. Clean Installation & Reproduction Commands
 
 ```sh
-git clone -b agentproof-2/takeover https://github.com/poojakpdoshi-cmd/agentproof.git
+git clone --branch agentproof-2/takeover https://github.com/poojakpdoshi-cmd/agentproof.git
 cd agentproof
-npm ci --ignore-scripts
+npm ci --ignore-scripts --no-audit --no-fund
 npm run typecheck
+npm run build
 npm test
-node demo/agentproof2-demo.ts --out docs/demo/v2
-node src/verify-evidence.ts docs/demo/v2/evidence.jsonl --pubkey docs/demo/v2/ed25519-pub.pem --require-sig
-node benchmarks/eval3/run-eval.ts
+python -m unittest discover -s python/tests -v
+npm run demo:v3
+node dist/verify-evidence.js docs/demo/v3/evidence.jsonl --pubkey docs/demo/v3/ledger-ed25519.pub.pem --require-sig
+node benchmarks/eval11/run-eval.ts
 ```
