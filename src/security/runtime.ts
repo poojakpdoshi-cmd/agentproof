@@ -201,7 +201,22 @@ export class AgentProofRuntime {
       if (!this.#capability && options.capabilityToken === undefined) return null;
       if (!this.#capability) return { status: 'blocked', stage: 'capability', code: 'INVALID_CAPABILITY' };
       const parsed = parseAction(targetAction, this.#contracts);
-      if ('error' in parsed) return { status: 'blocked', stage: 'firewall', code: parsed.error };
+      if ('error' in parsed) {
+        const verified = this.#capability.verifyChain(options.capabilityToken, {
+          issuer: this.#issuer,
+          taskId: this.#taskId,
+          objective: mandate.objective,
+        });
+        if (!verified.ok) {
+          this.ledger.append('capability-denied', { code: verified.code, agent: subject, tool: targetAction.tool });
+          return { status: 'blocked', stage: 'capability', code: verified.code };
+        }
+        if (verified.capability.agent !== subject) {
+          this.ledger.append('capability-denied', { code: 'IDENTITY_MISMATCH', capAgent: verified.capability.agent, jwtAgent: subject });
+          return { status: 'blocked', stage: 'capability', code: 'IDENTITY_MISMATCH' };
+        }
+        return null;
+      }
       const capCheck = this.#capability.authorizeAction(options.capabilityToken, {
         issuer: this.#issuer,
         taskId: this.#taskId,

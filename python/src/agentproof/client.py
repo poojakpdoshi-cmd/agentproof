@@ -26,10 +26,15 @@ class RecoveryDirective:
     def from_dict(cls, data: Optional[Dict[str, Any]]) -> Optional["RecoveryDirective"]:
         if not isinstance(data, dict):
             return None
-        alts = data.get("suggestedAlternatives") or data.get("suggested_alternatives") or []
+        alts = (
+            data.get("suggestedTargets")
+            or data.get("suggestedAlternatives")
+            or data.get("suggested_alternatives")
+            or []
+        )
         return cls(
-            blocked_tool=str(data.get("blockedTool") or data.get("blocked_tool") or ""),
-            reason=str(data.get("reason") or ""),
+            blocked_tool=str(data.get("blockedTool") or data.get("blocked_tool") or data.get("forbiddenTarget") or ""),
+            reason=str(data.get("reason") or data.get("reasonCode") or ""),
             remediation=str(data.get("remediation") or data.get("guidance") or ""),
             suggested_alternatives=tuple(str(x) for x in alts) if isinstance(alts, list) else (),
             raw=dict(data),
@@ -79,9 +84,12 @@ class RuntimeAuthorization:
 
 
 def _resolve_bridge_path(bridge_path: Optional[str | os.PathLike[str]] = None) -> Path:
+    if bridge_path is not None:
+        explicit = Path(bridge_path)
+        if explicit.is_file():
+            return explicit
+        raise FileNotFoundError(f"AgentProof bridge script not found at explicit path: {explicit}")
     candidates: List[Path] = []
-    if bridge_path:
-        candidates.append(Path(bridge_path))
     env_root = os.environ.get("AGENTPROOF_HOME")
     if env_root:
         candidates.append(Path(env_root) / "src" / "runtime-bridge.ts")
@@ -207,6 +215,13 @@ class AgentProofClient:
             finally:
                 if self._proc.poll() is None:
                     self._proc.kill()
+                    self._proc.wait(timeout=2.0)
+                for pipe in (self._proc.stdin, self._proc.stdout, self._proc.stderr):
+                    if pipe is not None:
+                        try:
+                            pipe.close()
+                        except Exception:
+                            pass
 
     def issue_root_capability(
         self,

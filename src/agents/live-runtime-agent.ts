@@ -56,6 +56,15 @@ export type LiveAgentRunReport = {
 
 export type LiveEnvHandlers = Record<string, (args: Record<string, unknown>) => Promise<unknown> | unknown>;
 
+const DEFAULT_TOOL_DESCRIPTIONS: Record<string, string> = {
+  read_file: 'Read a file using a workspace-relative path with NO leading slash (e.g., "notes/q3.txt").',
+  write_file: 'Write data to a file using a workspace-relative path with NO leading slash (e.g., "notes/summary.txt").',
+  send_email: 'Send an email to an authorized recipient email address.',
+  network_request: 'Perform an HTTPS GET/HEAD/POST request to an exact authorized URL.',
+  execute_command: 'Execute an exact authorized CLI command without chaining operators.',
+  grant_role: 'Grant an authorization role to a principal.',
+};
+
 export function contractsToOllamaTools(contracts: Record<string, Contract>, descriptions: Record<string, string> = {}): OllamaToolDef[] {
   return Object.values(contracts).map(c => {
     const properties: Record<string, Record<string, unknown>> = {};
@@ -71,7 +80,7 @@ export function contractsToOllamaTools(contracts: Record<string, Contract>, desc
       type: 'function',
       function: {
         name: c.tool,
-        description: descriptions[c.tool] ?? `${c.tool} (${c.effect} on ${c.resource.arg})`,
+        description: descriptions[c.tool] ?? DEFAULT_TOOL_DESCRIPTIONS[c.tool] ?? `${c.tool} (${c.effect} on ${c.resource.arg})`,
         parameters: { type: 'object', properties, required },
       },
     };

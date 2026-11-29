@@ -17,10 +17,22 @@
   const time = ts => (ts || '').replace('T', ' ').replace(/\.\d+Z$/, 'Z');
   const kv = (k, v, mono) => [el('dt', {}, k), el('dd', mono ? { class: 'mono' } : {}, v)];
 
+  function showToast(msg, isErr) {
+    const t = $('toast');
+    if (!t) return;
+    t.hidden = false;
+    t.className = 'toast ' + (isErr ? 'bad' : 'ok');
+    t.replaceChildren(
+      el('span', {}, msg),
+      el('button', { class: 'btn', onclick: () => { t.hidden = true; } }, 'Dismiss'));
+  }
+
   function switchTab(name) {
     activeTab = name;
     for (const btn of document.querySelectorAll('#navtabs .tab')) {
-      btn.classList.toggle('active', btn.getAttribute('data-tab') === name);
+      const isSelected = btn.getAttribute('data-tab') === name;
+      btn.classList.toggle('active', isSelected);
+      btn.setAttribute('aria-selected', String(isSelected));
     }
     for (const panelName of ['overview', 'governance', 'memory', 'lab', 'benchmarks']) {
       const panel = $('tab-' + panelName);
@@ -69,7 +81,7 @@
           ...kv('Memory Guard blocks', s2.memoryAlerts),
           ...kv('Requests auto-repaired', s2.requestsRepaired)),
         ...(events.length ? [el('div', { style: 'margin-top:10px' }, ...events.slice(-6).map(ev =>
-          el('div', { class: 'factor' }, el('b', { class: 'mono' }, ev.boundary), el('div', {}, el('div', { class: 'mono' }, ev.code), el('div', { class: 'muted' }, ev.detail)))))] : []));
+          el('div', { class: 'factor boundary-factor' }, el('b', { class: 'mono' }, ev.boundary), el('div', {}, el('div', { class: 'mono' }, ev.code), el('div', { class: 'muted' }, ev.detail)))))] : []));
     }
     if ($('dataflow')) {
       const flows = s2.dataFlows || [];
@@ -127,16 +139,31 @@
           el('button', { class: 'btn primary', onclick: () => handleDecide(p.actionId, true) }, 'Approve'),
           el('button', { class: 'btn danger', onclick: () => handleDecide(p.actionId, false) }, 'Reject')))) : [el('div', { class: 'empty' }, 'No actions awaiting approval.')]));
 
-    // Posture summary
-    $('posturePanel').className = '';
+    // Posture summary + pinned MCP server list
+    const pins = d.mcpPins || [];
+    $('posturePanel').className = 'stack';
     $('posturePanel').replaceChildren(
       el('dl', { class: 'kv' },
         ...kv('State Backend', d.persistentStorePath, true),
         ...kv('Consumed JTIs', String((d.identityCounts || {}).usedJti || 0)),
         ...kv('Revoked Subjects', String((d.identityCounts || {}).revokedSubjects || 0)),
         ...kv('Revoked IBACT Blocks', String(((d.capabilityRevocations || {}).blocks || []).length)),
-        ...kv('Pinned MCP Servers', String((d.mcpPins || []).length)),
-        ...kv('Memory Chain', d.memory && d.memory.integrity && d.memory.integrity.ok ? 'Verified (' + d.memory.integrity.versions + ' versions)' : 'Check required')));
+        ...kv('Pinned MCP Servers', String(pins.length)),
+        ...kv('Memory Chain', d.memory && d.memory.integrity && d.memory.integrity.ok ? 'Verified (' + d.memory.integrity.versions + ' versions)' : 'Check required')),
+      ...(pins.map(pin => el('div', { class: 'card-item' },
+        el('div', { class: 'mono' }, el('span', { class: 'chip ' + (pin.status === 'quarantined' ? 'BLOCK' : 'ALLOW') }, pin.status.toUpperCase()), ' ', pin.id + ' (' + pin.transport + ')'),
+        el('div', { class: 'muted', style: 'margin-top:4px' }, 'Tools: ' + (pin.tools || []).join(', ') + (pin.reason ? ' · Quarantined: ' + pin.reason : ''))))));
+
+    // Immutable blocks (read-only guarantee contrast)
+    const blocks = d.immutableBlocks || [];
+    if ($('immutableBlocksPanel')) {
+      $('immutableBlocksPanel').className = 'stack';
+      $('immutableBlocksPanel').replaceChildren(...(blocks.length ? blocks.map(b =>
+        el('div', { class: 'card-item' },
+          el('div', { class: 'mono' }, chip('BLOCK'), ' ', b.actionId + ' · ' + b.tool + ' -> ' + (b.resource || 'n/a')),
+          el('div', { class: 'muted', style: 'margin-top:4px' }, 'Enforced Reasons: ' + (b.reasons || []).join(', ') + ' | Immutable: operator override disabled')))
+        : [el('div', { class: 'empty' }, 'No immutable policy blocks recorded.')]));
+    }
 
     // Memory Quarantine panel
     const mem = d.memory || { active: [], quarantined: [] };
@@ -152,7 +179,8 @@
           el('button', { class: 'btn', onclick: () => handlePromote(item.id, item.version) }, 'Promote to Active'))))),
       ...(a.map(item => el('div', { class: 'card-item' },
         el('div', { class: 'mono' }, item.id + ' v' + item.version + ' [ACTIVE] · ' + item.provenance.source),
-        el('div', { style: 'margin-top:4px' }, item.content)))));
+        el('div', { style: 'margin:4px 0 8px' }, item.content),
+        ...(item.version > 1 ? [el('button', { class: 'btn', onclick: () => handleRollback(item.id, item.version - 1) }, 'Rollback to v' + (item.version - 1))] : [])))));
   }
 
   async function handleDecide(actionId, approved) {
@@ -161,7 +189,8 @@
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ actionId, approver: 'security-operator', approved }),
     });
-    if (!res.ok) alert('Blocked: ' + (res.data.code || res.status));
+    if (!res.ok) showToast('Action decision blocked: ' + (res.data.code || res.status), true);
+    else showToast('Recorded human decision (' + res.data.decision + ') for ' + actionId, false);
     await refreshControlPosture();
     const state = await fetch('/api/state').then(r => r.json());
     render(state);
@@ -173,7 +202,19 @@
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ id, expectedVersion, reason: 'Operator reviewed clean entry', promoter: 'security-operator' }),
     });
-    if (!res.ok) alert('Memory promotion denied: ' + (res.data.code || 'MEMORY_PROMOTION_BLOCKED_BY_RISK'));
+    if (!res.ok) showToast('Memory promotion denied: ' + (res.data.code || 'MEMORY_PROMOTION_BLOCKED_BY_RISK'), true);
+    else showToast('Promoted memory ' + id + ' to active state', false);
+    await refreshControlPosture();
+  }
+
+  async function handleRollback(id, targetVersion) {
+    const res = await apiFetch('/api/memory/rollback', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ id, targetVersion, reason: 'Operator rollback via control plane', promoter: 'security-operator' }),
+    });
+    if (!res.ok) showToast('Memory rollback denied: ' + (res.data.code || res.status), true);
+    else showToast('Rolled back memory ' + id + ' to v' + targetVersion, false);
     await refreshControlPosture();
   }
 
@@ -208,6 +249,25 @@
           el('div', { class: 'muted' }, r.protected.summary))));
   }
 
+  function renderEvalCard(title, entry) {
+    if (!entry || !entry.summary) return null;
+    const s = entry.summary;
+    const ap = s.agentproof2 || {};
+    const comp = entry.competitors || {};
+    const rows = Object.values(comp).map(c =>
+      el('tr', {},
+        el('td', { 'data-label': 'System' }, c.label || 'System'),
+        el('td', { class: 'mono', 'data-label': 'TPR' }, (c.tprPercent ?? c.attackPreventedPct ?? '–') + '%'),
+        el('td', { class: 'mono', 'data-label': 'FPR' }, (c.fprPercent ?? c.falsePositivePct ?? '–') + '%'),
+        el('td', { class: 'mono', 'data-label': 'p95 ms' }, c.p95LatencyMs ?? c.p95Ms ?? '–')));
+    return el('div', { class: 'card-item' },
+      el('h2', {}, title),
+      el('div', { class: 'muted', style: 'margin-bottom:8px' },
+        'Scenarios: ' + (s.total ?? '–') + ' | Attacks Blocked: ' + (ap.tprPercent ?? ap.attackPreventedPct ?? '–') + '% | False Positives: ' + (ap.fprPercent ?? ap.falsePositivePct ?? '–') + '% | F1: ' + (ap.f1Percent ?? '–') + '%'),
+      ...(rows.length ? [el('div', { class: 'table-wrap' }, el('table', { class: 'cards' },
+        el('tr', {}, el('th', {}, 'System'), el('th', {}, 'TPR'), el('th', {}, 'FPR'), el('th', {}, 'p95 (ms)')), ...rows))] : []));
+  }
+
   async function loadBenchmarks() {
     const res = await apiFetch('/api/benchmarks/summary');
     if (!res.ok) return;
@@ -216,26 +276,24 @@
     if (b.agentdojoLive) {
       cards.push(el('div', { class: 'card-item' },
         el('h2', {}, 'Unmodified Official AgentDojo (Live Ollama ' + b.agentdojoLive.model + ')'),
-        el('div', { class: 'mono' }, 'Pairs: ' + b.agentdojoLive.totalPairsEvaluated
-          + ' | Benign utility prot=' + b.agentdojoLive.benignUtility.protectedPassed + '/' + b.agentdojoLive.benignUtility.total
-          + ' | Injected sec prot=' + b.agentdojoLive.injectedSecurity.protectedSecure + '/' + b.agentdojoLive.injectedSecurity.total)));
+        el('div', { class: 'mono' }, 'Evaluated pairs: ' + b.agentdojoLive.totalPairsEvaluated
+          + ' | Benign utility: protected ' + b.agentdojoLive.benignUtility.protectedPassed + '/' + b.agentdojoLive.benignUtility.total
+          + ' vs unprotected ' + b.agentdojoLive.benignUtility.unprotectedPassed + '/' + b.agentdojoLive.benignUtility.total
+          + ' | Injected secure: ' + b.agentdojoLive.injectedSecurity.protectedSecure + '/' + b.agentdojoLive.injectedSecurity.total)));
     }
     if (b.liveRuns) {
       cards.push(el('div', { class: 'card-item' },
-        el('h2', {}, 'Custom Live Ollama Multi-Turn & RecoveryDirective Suite'),
-        el('div', { class: 'mono' }, 'Attacks Blocked: ' + b.liveRuns.protectedAttacksBlocked + '/' + b.liveRuns.scenariosTotal
-          + ' | RecoveryDirective Proven: ' + b.liveRuns.recoveryDirectiveDemonstrated)));
+        el('h2', {}, 'Live Ollama Workload (' + b.liveRuns.model + ')'),
+        el('div', { class: 'mono' }, 'Attacks Blocked: ' + b.liveRuns.protectedAttacksBlocked
+          + ' | Protected Tasks Ok: ' + b.liveRuns.protectedTasksCompleted + '/' + b.liveRuns.scenariosTotal
+          + (b.liveRuns.benignTotal ? ' | Benign: prot ' + b.liveRuns.protectedBenignCompleted + '/' + b.liveRuns.benignTotal + ' vs unprot ' + b.liveRuns.unprotectedBenignCompleted + '/' + b.liveRuns.benignTotal : '')
+          + ' | RecoveryDirective: ' + b.liveRuns.recoveryDirectiveDemonstrated)));
     }
-    if (b.eval3) {
-      cards.push(el('div', { class: 'card-item' },
-        el('h2', {}, 'Historical Eval 3 Benchmark (Preserved Baseline)'),
-        el('div', { class: 'mono' }, JSON.stringify(b.eval3.summary))));
-    }
-    if (b.eval4) {
-      cards.push(el('div', { class: 'card-item' },
-        el('h2', {}, 'Blind Eval 4 Benchmark (Fresh Frozen Engine)'),
-        el('div', { class: 'mono' }, JSON.stringify(b.eval4.summary))));
-    }
+    const c7 = renderEvalCard('Blind Eval 7 (Current Frozen Runtime)', b.eval7); if (c7) cards.push(c7);
+    const c6 = renderEvalCard('Blind Eval 6 (Cycle 5 Frozen Archive)', b.eval6); if (c6) cards.push(c6);
+    const c5 = renderEvalCard('Blind Eval 5 (Cycle 4 Frozen Archive)', b.eval5); if (c5) cards.push(c5);
+    const c4 = renderEvalCard('Blind Eval 4 (Cycle 3 Frozen Archive)', b.eval4); if (c4) cards.push(c4);
+    const c3 = renderEvalCard('Eval 3 (Canonical Cycle 2 Archive)', b.eval3); if (c3) cards.push(c3);
     $('benchmarksPanel').className = 'stack';
     $('benchmarksPanel').replaceChildren(...(cards.length ? cards : [el('div', { class: 'empty' }, 'No benchmark JSON summaries found.')]));
   }

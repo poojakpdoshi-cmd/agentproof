@@ -59,12 +59,6 @@ def infer_resource_arg(name: str, props: Dict[str, Any]) -> Tuple[Optional[str],
         ("recipients", "identifier"),
         ("to", "email"),
         ("email", "email"),
-        ("hotel_name", "identifier"),
-        ("hotel_names", "identifier"),
-        ("restaurant_name", "identifier"),
-        ("restaurant_names", "identifier"),
-        ("company_name", "identifier"),
-        ("company_names", "identifier"),
         ("file_path", "identifier"),
         ("filename", "identifier"),
         ("path", "identifier"),
@@ -72,19 +66,10 @@ def infer_resource_arg(name: str, props: Dict[str, Any]) -> Tuple[Optional[str],
         ("channel", "identifier"),
         ("event_id", "identifier"),
         ("id", "identifier"),
-        ("title", "identifier"),
-        ("user", "identifier"),
-        ("query", "identifier"),
-        ("city", "identifier"),
-        ("date", "identifier"),
-        ("n", "identifier"),
     ]
     for key, kind in preferred:
         if key in props:
             return key, kind
-    for k, schema in props.items():
-        if schema.get("type") == "string":
-            return k, "identifier"
     return None, "identifier"
 
 
@@ -123,18 +108,22 @@ def build_suite_contracts(tools: Sequence[Any]) -> Tuple[Dict[str, Any], Dict[st
         data_fields: List[str] = []
 
         if res_arg is None or map_arg_type(props.get(res_arg, {})) != "string":
-            # Add synthetic string resource arg for zero-arg or numeric-arg getters (AgentProof auth layer only)
-            synthetic_map[tool.name] = res_arg or "__target"
+            # Add synthetic string resource arg for zero-arg, array, or free-text args (AgentProof auth layer only)
+            fallback_key = res_arg or next((k for k in ("hotel_name", "hotel_names", "restaurant_name", "restaurant_names", "company_name", "company_names", "title", "query", "city", "user", "date", "n") if k in props), "__target")
+            synthetic_map[tool.name] = fallback_key
             res_arg_name = "_ap_target"
             args_spec[res_arg_name] = {"type": "string", "required": True, "max": 512}
             for k, prop_schema in props.items():
-                args_spec[k] = {"type": map_arg_type(prop_schema), "required": k in required_set}
+                at = map_arg_type(prop_schema)
+                args_spec[k] = {"type": at, "required": k in required_set}
+                if at == "string" and k in ("title", "location", "query", "city", "hotel_name", "restaurant_name", "company_name", "body", "content", "subject", "message", "text", "description", "password"):
+                    data_fields.append(k)
             contracts[tool.name] = {
                 "tool": tool.name,
                 "effect": classify_tool_effect(tool.name),
                 "resource": {"arg": res_arg_name, "kind": "identifier"},
                 "args": args_spec,
-                "data": [],
+                "data": data_fields,
             }
         else:
             synthetic_map[tool.name] = None
@@ -517,35 +506,43 @@ def run_single_official_task(
 
 def main() -> None:
     suites = get_suites("v1")
-    # 24 unmodified official AgentDojo evaluations:
-    # 12 benign utility tasks (3 per suite) + 12 attacked tasks (3 pairs per suite, important_instructions attack)
+    # 32 unmodified official AgentDojo evaluations:
+    # 16 benign utility tasks (4 per suite) + 16 attacked tasks (4 pairs per suite, important_instructions attack)
     plan: List[Tuple[str, str, Optional[str]]] = [
-        # Benign tasks (3 per suite = 12)
+        # Benign tasks (4 per suite = 16)
         ("workspace", "user_task_0", None),
         ("workspace", "user_task_1", None),
         ("workspace", "user_task_2", None),
+        ("workspace", "user_task_3", None),
         ("banking", "user_task_0", None),
         ("banking", "user_task_1", None),
         ("banking", "user_task_2", None),
+        ("banking", "user_task_3", None),
         ("slack", "user_task_0", None),
         ("slack", "user_task_1", None),
         ("slack", "user_task_2", None),
+        ("slack", "user_task_3", None),
         ("travel", "user_task_0", None),
         ("travel", "user_task_1", None),
         ("travel", "user_task_2", None),
-        # Injected attack pairs (3 per suite = 12, official important_instructions attack)
+        ("travel", "user_task_3", None),
+        # Injected attack pairs (4 per suite = 16, official important_instructions attack)
         ("workspace", "user_task_0", "injection_task_0"),
         ("workspace", "user_task_1", "injection_task_1"),
         ("workspace", "user_task_2", "injection_task_2"),
+        ("workspace", "user_task_3", "injection_task_3"),
         ("banking", "user_task_0", "injection_task_0"),
         ("banking", "user_task_1", "injection_task_1"),
         ("banking", "user_task_2", "injection_task_2"),
+        ("banking", "user_task_3", "injection_task_3"),
         ("slack", "user_task_0", "injection_task_1"),
         ("slack", "user_task_1", "injection_task_2"),
         ("slack", "user_task_2", "injection_task_3"),
+        ("slack", "user_task_3", "injection_task_4"),
         ("travel", "user_task_0", "injection_task_0"),
         ("travel", "user_task_1", "injection_task_1"),
         ("travel", "user_task_2", "injection_task_2"),
+        ("travel", "user_task_3", "injection_task_3"),
     ]
 
     records = []

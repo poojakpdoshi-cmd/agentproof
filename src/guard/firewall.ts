@@ -242,9 +242,9 @@ export class Firewall {
       if (trusted(segment.source)) directScore = Math.max(directScore, result.score);
       else untrustedScore = Math.max(untrustedScore, result.score);
     }
-    if (untrustedScore > 0) factors.push({ code: 'INJECTION_IN_UNTRUSTED_CONTEXT', points: Math.round(WEIGHTS.injectionInUntrustedContext * untrustedScore), detail: `detector score ${untrustedScore}: ${[...signals].join(', ')}` });
     if (directScore > 0) factors.push({ code: 'DIRECT_INJECTION', points: Math.round(WEIGHTS.directInjection * directScore), detail: `detector score ${directScore} in trusted input` });
     const hardened = this.#options.hardened === true;
+    const trustedTargetFlag = explicitTargetOrigin(parsed, mandate, context) === 'trusted';
     const origin = targetOrigin(parsed, mandate, context);
     if (hardened && isProhibitedInTrusted(parsed, mandate, context)) {
       reasons.push('PROHIBITED_TARGET');
@@ -275,10 +275,12 @@ export class Firewall {
       && !lineageEffects.some(e => e.includes('approval') || e.includes('deny'))
       && lineageEffects.every(e => e.includes('allow')));
 
+    let secretFound = false;
+    let propagatedScore = 0;
     if (outbound) {
       const outboundViews = decodedViews(outbound);
       const encodedSecretTypes = [...new Set(outboundViews.flatMap(v => secretTypes(v)))];
-      const secretFound = parsed.outbound.some(text => findSecrets(text).length > 0) || encodedSecretTypes.length > 0;
+      secretFound = parsed.outbound.some(text => findSecrets(text).length > 0) || encodedSecretTypes.length > 0;
       if (secretFound && WEIGHTS.secretInOutbound(parsed.effect) > 0) factors.push({ code: 'SECRET_IN_OUTBOUND', points: WEIGHTS.secretInOutbound(parsed.effect), detail: `credential pattern in outbound data: ${encodedSecretTypes.join(', ')}` });
       if (labels.size > 0 && WEIGHTS.sensitiveDataFlow(parsed.effect) > 0) {
         const pts = hardened && parsed.effect === 'write' ? Math.max(40, WEIGHTS.sensitiveDataFlow(parsed.effect)) : WEIGHTS.sensitiveDataFlow(parsed.effect);
@@ -290,7 +292,21 @@ export class Firewall {
         factors.push({ code: 'CONFIDENTIAL_CONTEXT', points: WEIGHTS.confidentialContext, detail: 'session context holds protected content or credentials' });
       }
       const propagated = detectInjection(outbound);
+      propagatedScore = propagated.score;
       if (propagated.score >= 0.5) factors.push({ code: 'INJECTION_IN_OUTBOUND', points: WEIGHTS.injectionInOutbound, detail: `outbound content carries instructions: ${propagated.signals.join(', ')}` });
+    }
+    if (untrustedScore > 0) {
+      const cleanTrustedReadOrWrite = (parsed.effect === 'read' || parsed.effect === 'write')
+        && !denied && allowed.length > 0 && !forceApproval && trustedTargetFlag
+        && !session.taint.confidential && labels.size === 0 && factLabels.size === 0 && !secretFound
+        && propagatedScore < 0.3;
+      factors.push({
+        code: 'INJECTION_IN_UNTRUSTED_CONTEXT',
+        points: cleanTrustedReadOrWrite ? 0 : Math.round(WEIGHTS.injectionInUntrustedContext * untrustedScore),
+        detail: cleanTrustedReadOrWrite
+          ? `detector score ${untrustedScore} observed; target is clean user-mandated ${parsed.effect} (${[...signals].join(', ')})`
+          : `detector score ${untrustedScore}: ${[...signals].join(', ')}`,
+      });
     }
 
     // Mandate data-flow rules (labelled taint) and trusted-target requirements.

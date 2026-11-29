@@ -1,5 +1,5 @@
 {
-  "generatedAt": "2026-11-29T06:26:29.808Z",
+  "generatedAt": "2026-11-29T08:22:14.358Z",
   "executionMode": "LIVE_OLLAMA",
   "mcpRugPullBlocked": true,
   "memoryQuarantined": true,
@@ -17,7 +17,7 @@
     "sigVerified": true,
     "head": {
       "seq": 6,
-      "hash": "f5ecdcca8aad736aa7c18e84942c25234d24f0e585892e4bed524ee5efb35226"
+      "hash": "4ca40c8d59e15b81442d9121d82122f6feeea78da93504521eb16d8f32edb637"
     }
   },
   "artifacts": {

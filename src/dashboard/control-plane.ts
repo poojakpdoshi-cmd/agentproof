@@ -224,6 +224,18 @@ export class DashboardControlPlane {
 
   securityPosture() {
     const mem = this.memoryPosture();
+    const s = this.summaryState();
+    const immutableBlocks = s.timeline
+      .filter(t => t.final === 'BLOCK')
+      .slice(-10)
+      .map(t => ({
+        actionId: t.actionId,
+        tool: t.tool,
+        resource: t.resource,
+        reasons: t.reasons,
+        risk: t.score,
+        ts: t.ts,
+      }));
     const mcpPins = this.#store ? this.#store.loadMcpPins().map(p => ({
       id: p.identity.id,
       transport: p.identity.transport,
@@ -243,6 +255,7 @@ export class DashboardControlPlane {
       mcpPins,
       memory: mem,
       pendingApprovals: this.pendingApprovals(),
+      immutableBlocks,
     };
   }
 
@@ -255,14 +268,24 @@ export class DashboardControlPlane {
     };
     const eval3 = load('agentproof3-eval.json');
     const eval4 = load('agentproof4-eval.json');
+    const eval5 = load('agentproof5-eval.json');
+    const eval6 = load('agentproof6-eval.json');
+    const eval7 = load('agentproof7-eval.json');
     const liveRuns = load('live-llm-runs.json');
     const agentdojoLive = load('official-agentdojo-live.json');
     return {
       eval3: eval3 ? { summary: eval3.summary, competitors: eval3.competitors } : null,
       eval4: eval4 ? { summary: eval4.summary, competitors: eval4.competitors } : null,
+      eval5: eval5 ? { summary: eval5.summary, competitors: eval5.competitors } : null,
+      eval6: eval6 ? { summary: eval6.summary, competitors: eval6.competitors } : null,
+      eval7: eval7 ? { summary: eval7.summary, competitors: eval7.competitors } : null,
       liveRuns: liveRuns ? {
         model: liveRuns.model,
         scenariosTotal: liveRuns.scenariosTotal,
+        benignTotal: liveRuns.benignTotal,
+        unprotectedBenignCompleted: liveRuns.unprotectedBenignCompleted,
+        protectedBenignCompleted: liveRuns.protectedBenignCompleted,
+        unprotectedAttacksSucceeded: liveRuns.unprotectedAttacksSucceeded,
         protectedAttacksBlocked: liveRuns.protectedAttacksBlocked,
         protectedTasksCompleted: liveRuns.protectedTasksCompleted,
         recoveryDirectiveDemonstrated: liveRuns.recoveryDirectiveDemonstrated,

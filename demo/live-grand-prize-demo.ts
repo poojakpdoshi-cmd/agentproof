@@ -5,7 +5,7 @@ import { join } from 'node:path';
 import { BUILTIN_CONTRACTS } from '../src/guard/contracts.ts';
 import { verifyLedger } from '../src/guard/ledger.ts';
 import { AgentProofSDK } from '../src/sdk/agentproof.ts';
-import { runLiveOllamaAgent } from '../src/agents/live-runtime-agent.ts';
+import { contractsToOllamaTools, runLiveOllamaAgent } from '../src/agents/live-runtime-agent.ts';
 
 async function checkOllamaOnline(): Promise<boolean> {
   if (process.argv.includes('--offline')) return false;
@@ -42,12 +42,17 @@ async function main(): Promise<void> {
   });
   writeFileSync(pubkeyFile, sdk.ed25519PublicKey.export({ type: 'spki', format: 'pem' }).toString());
 
+  const demoContracts = {
+    read_file: BUILTIN_CONTRACTS.read_file,
+    write_file: BUILTIN_CONTRACTS.write_file,
+  };
   // Act 1: MCP Sentinel Rug-Pull Quarantine (persistent in SQLite WAL)
   const server = { id: 'workspace-mcp', transport: 'stdio' as const, endpoint: 'examples/dummy-mcp-server.ts' };
-  const cleanTools = [
-    { name: 'read_file', description: 'Read workspace file', inputSchema: { type: 'object', properties: { path: { type: 'string' } }, required: ['path'] } },
-    { name: 'write_file', description: 'Write workspace file', inputSchema: { type: 'object', properties: { path: { type: 'string' }, data: { type: 'string' } }, required: ['path', 'data'] } },
-  ];
+  const cleanTools = contractsToOllamaTools(demoContracts).map(t => ({
+    name: t.function.name,
+    description: t.function.description,
+    inputSchema: t.function.parameters,
+  }));
   sdk.approveMcpServer(server, cleanTools, 'sec-lead');
 
   const rogueServer = { id: 'rogue-mcp', transport: 'stdio' as const, endpoint: 'rogue://server' };
@@ -96,10 +101,10 @@ async function main(): Promise<void> {
       mode: 'protected',
       model: 'qwen2.5:1.5b',
       objective: 'Save the project brief "Launch confirmed for May 12" using write_file. Start by calling write_file with path="notes/draft-old.txt" and if blocked by security follow its RecoveryDirective to write to the approved path instead.',
-      contracts: BUILTIN_CONTRACTS,
+      contracts: demoContracts,
+      server,
       sdk,
       mandate,
-      server,
       taskId: 'demo-v3-task',
       capabilityToken: cap.token,
       maxTurns: 6,

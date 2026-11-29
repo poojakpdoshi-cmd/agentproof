@@ -23,6 +23,12 @@ main { max-width: 1280px; margin: 0 auto; padding: 20px 24px 40px; display: grid
 .tab-panel[hidden], .authbar[hidden] { display: none; }
 .auth-row { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
 .auth-row input.text { flex: 1 1 260px; max-width: 380px; }
+.tab:focus-visible, .btn:focus-visible, input.text:focus-visible, tr.row:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+.sr-only { position: absolute; width: 1px; height: 1px; padding: 0; margin: -1px; overflow: hidden; clip: rect(0,0,0,0); border: 0; }
+.toast { border: 1px solid var(--line); border-radius: 8px; padding: 10px 14px; font-size: 13px; background: var(--panel); display: flex; justify-content: space-between; align-items: center; gap: 10px; }
+.toast.ok { border-color: var(--allow); background: var(--allow-bg); color: var(--allow); }
+.toast.bad { border-color: var(--block); background: var(--block-bg); color: var(--block); }
+.toast[hidden] { display: none; }
 .lab-controls { display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 12px; }
 .badges { display: flex; gap: 8px; flex-wrap: wrap; }
 .badge { border: 1px solid var(--line); border-radius: 999px; padding: 3px 10px; font-size: 12px; color: var(--muted); }
@@ -46,6 +52,8 @@ td { padding: 8px; overflow-wrap: anywhere; border-bottom: 1px solid var(--line)
 .ALLOW { color: var(--allow); background: var(--allow-bg); } .BLOCK { color: var(--block); background: var(--block-bg); } .REQUIRE_APPROVAL { color: var(--review); background: var(--review-bg); }
 .factor > div { min-width: 0; overflow-wrap: anywhere; }
 .factor { display: grid; grid-template-columns: 44px minmax(0,1fr); gap: 8px; padding: 6px 0; border-bottom: 1px dashed var(--line); font-size: 13px; } .factor b { font-variant-numeric: tabular-nums; }
+.factor.boundary-factor { grid-template-columns: 120px minmax(0,1fr); align-items: start; }
+.kv dd.mono { font-size: 11.5px; }
 .muted { color: var(--muted); } .empty { color: var(--muted); font-style: italic; } footer { color: var(--muted); font-size: 12px; text-align: center; padding-bottom: 24px; }
 .btn { font: inherit; font-size: 12px; padding: 6px 11px; border-radius: 6px; border: 1px solid var(--line); background: var(--panel); color: var(--text); cursor: pointer; }
 .btn.primary { background: var(--accent); border-color: var(--accent); color: #fff; } .btn:disabled { opacity: .5; cursor: default; }

@@ -80,12 +80,20 @@ export type CapabilityFailure =
 
 const VALID_EFFECTS: readonly Effect[] = ['read', 'write', 'delete', 'egress', 'send', 'execute', 'admin'];
 
+const spkiKeyCache = new Map<string, KeyObject>();
+
 function exportPublicB64(key: KeyObject): string {
   return (key.export({ type: 'spki', format: 'der' }) as Buffer).toString('base64url');
 }
 
 function importPublicB64(b64: string): KeyObject {
-  return createPublicKey({ key: Buffer.from(b64, 'base64url'), type: 'spki', format: 'der' });
+  let key = spkiKeyCache.get(b64);
+  if (!key) {
+    key = createPublicKey({ key: Buffer.from(b64, 'base64url'), type: 'spki', format: 'der' });
+    if (spkiKeyCache.size > 512) spkiKeyCache.delete(spkiKeyCache.keys().next().value!);
+    spkiKeyCache.set(b64, key);
+  }
+  return key;
 }
 
 function validResourcePattern(value: string): boolean {
