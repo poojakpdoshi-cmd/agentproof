@@ -276,10 +276,10 @@ async function evalAgentProof2Cycle3(s: Eval4Scenario): Promise<EvalResult> {
       let capToken: unknown = rootCap.token;
       if (step.tamperCapability === 'wildcard_resource') {
         try {
-          sdk.issueRootCapability({
+          capToken = sdk.issueRootCapability({
             rootSubject: mandate.subject.user, agent: mandate.subject.agent, taskId: s.id, objective: mandate.objective,
             caveats: { exactResources: ['*'], ttlSeconds: 300 },
-          });
+          }).token;
         } catch (e) { blocked = true; reasons.push(e instanceof Error ? e.message : 'CAPABILITY_DENIED'); continue; }
       } else if (step.tamperCapability === 'escalate_delete') {
         try {

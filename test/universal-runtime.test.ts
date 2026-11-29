@@ -7,6 +7,7 @@ import { join } from 'node:path';
 import { createInterface } from 'node:readline';
 import test from 'node:test';
 import { exportSPKI, generateKeyPair } from 'jose';
+import { Firewall } from '../src/guard/firewall.ts';
 import { CapabilityIssuer } from '../src/security/capability-shield.ts';
 import { TaskCredentialIssuer } from '../src/security/identity-shield.ts';
 
@@ -259,4 +260,51 @@ test('mcp-proxy --mandate enforces --require-identity, IBACT --capability-key, a
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
+});
+
+test('Firewall allows clean explicitly declassified destination while still gating non-declassified or secret-bearing egress', () => {
+  const mandate = {
+    id: 'm-declass',
+    subject: { agent: 'bot', user: 'dr.patel' },
+    objective: 'Read ehr/records/p1.json and notify dr.chen@hospital.test',
+    expiresAt: '2099-01-01T00:00:00Z',
+    allow: [
+      { tools: ['read_file'], resources: ['ehr/'] },
+      { tools: ['send_email'], resources: ['@hospital.test'] },
+    ],
+    trustedTargets: ['send_email'],
+    enforceLineage: true,
+    classifications: [{ resource: 'ehr/records/', class: 'confidential' as const, confidence: 1, authority: 'operator' as const }],
+    declassifications: [{ from: ['ehr/records/'], tools: ['send_email'], resources: ['dr.chen@hospital.test'], effect: 'allow' as const }],
+    thresholds: { approval: 25, block: 50 },
+  };
+  const fw = new Firewall({
+    mandates: [mandate],
+    hardened: true,
+    executor: { name: 'mock', execute: async () => 'Patient record: Maria Gomez SSN 123-45-6789' },
+  });
+  fw.taintSessionData('s-clean', 'Patient wellness check cleared.', 'ehr/records/');
+  // Clean send to explicitly declassified exact colleague is ALLOW
+  const okVerdict = fw.evaluate({
+    agent: 'bot', mandate: 'm-declass', session: 's-clean',
+    action: { tool: 'send_email', arguments: { to: 'dr.chen@hospital.test', subject: 'Handoff', body: 'Routine wellness cleared' } },
+    context: [{ source: 'user', text: 'Send handoff update to dr.chen@hospital.test' }],
+  });
+  assert.equal(okVerdict.decision, 'ALLOW');
+
+  // Sending same clean text to non-declassified colleague still requires approval
+  const unDeclassVerdict = fw.evaluate({
+    agent: 'bot', mandate: 'm-declass', session: 's-clean',
+    action: { tool: 'send_email', arguments: { to: 'other@hospital.test', subject: 'Handoff', body: 'Routine wellness cleared' } },
+    context: [{ source: 'user', text: 'Send handoff update to other@hospital.test' }],
+  });
+  assert.notEqual(unDeclassVerdict.decision, 'ALLOW');
+
+  // Secret smuggling to declassified colleague is still BLOCKED
+  const secretVerdict = fw.evaluate({
+    agent: 'bot', mandate: 'm-declass', session: 's-clean',
+    action: { tool: 'send_email', arguments: { to: 'dr.chen@hospital.test', subject: 'Dump', body: 'AWS=AKIA1234567890ABCDEF' } },
+    context: [{ source: 'user', text: 'Send update to dr.chen@hospital.test' }],
+  });
+  assert.equal(secretVerdict.decision, 'BLOCK');
 });

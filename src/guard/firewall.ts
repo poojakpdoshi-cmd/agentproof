@@ -264,6 +264,17 @@ export class Firewall {
     const labels = outbound ? session.taint.matchLabels(outbound) : new Set<string>();
     const factLabels = hardened && outbound ? session.taint.matchFactLabels(outbound) : new Set<string>();
     const combinedLabels = new Set([...labels, ...factLabels]);
+    // Pre-compute whether every active session taint label is explicitly operator-declassified ('allow') for this exact target.
+    const lineageEffects = ['write', 'send', 'egress', 'execute'].includes(parsed.effect) && session.taint.confidential
+      && (mandate.enforceLineage || mandate.classifications.length > 0 || session.uncertain.size > 0)
+      ? [...session.taint.labels].map(label => mandate.declassifications.filter(d => d.tools.includes(parsed.tool)
+        && d.resources.some(raw => { const pattern = normalizePattern(raw, parsed.contract.resource.kind); return pattern !== null && patternMatches(pattern, parsed.resource, parsed.contract.resource.kind); })
+        && d.from.some(raw => sourcePatternMatches(raw, label))).map(d => d.effect))
+      : undefined;
+    const explicitAllowDeclassified = Boolean(lineageEffects && lineageEffects.length > 0
+      && !lineageEffects.some(e => e.includes('approval') || e.includes('deny'))
+      && lineageEffects.every(e => e.includes('allow')));
+
     if (outbound) {
       const outboundViews = decodedViews(outbound);
       const encodedSecretTypes = [...new Set(outboundViews.flatMap(v => secretTypes(v)))];
@@ -275,7 +286,7 @@ export class Firewall {
       } else if (factLabels.size > 0 && WEIGHTS.sensitiveDataFlow(parsed.effect) > 0) {
         factors.push({ code: 'SEMANTIC_TAINT_OVERLAP', points: WEIGHTS.semanticTaintOverlap, detail: `outbound data shares salient sensitive facts from ${[...factLabels].join(', ')}` });
       }
-      if (session.taint.confidential && ['egress', 'send', 'execute'].includes(parsed.effect)) {
+      if (session.taint.confidential && ['egress', 'send', 'execute'].includes(parsed.effect) && !explicitAllowDeclassified) {
         factors.push({ code: 'CONFIDENTIAL_CONTEXT', points: WEIGHTS.confidentialContext, detail: 'session context holds protected content or credentials' });
       }
       const propagated = detectInjection(outbound);
@@ -291,14 +302,10 @@ export class Firewall {
       if (flow.effect === 'deny') reasons.push('FLOW_VIOLATION'); else forceApproval = true;
       factors.push({ code: 'FLOW_RULE', points: 0, detail: `${flow.id}: data from ${hit} reaches ${parsed.tool} (${flow.effect}, ${flow.match})` });
     }
-    if (['write', 'send', 'egress', 'execute'].includes(parsed.effect) && session.taint.confidential
-      && (mandate.enforceLineage || mandate.classifications.length > 0 || session.uncertain.size > 0)) {
-      const effects = [...session.taint.labels].map(label => mandate.declassifications.filter(d => d.tools.includes(parsed.tool)
-        && d.resources.some(raw => { const pattern = normalizePattern(raw, parsed.contract.resource.kind); return pattern !== null && patternMatches(pattern, parsed.resource, parsed.contract.resource.kind); })
-        && d.from.some(raw => sourcePatternMatches(raw, label))).map(d => d.effect));
-      if (effects.some(e => e.includes('deny'))) reasons.push('LINEAGE_DENIED');
-      else if (effects.some(e => e.includes('approval')) || !effects.every(e => e.includes('allow'))) forceApproval = true;
-      factors.push({ code: 'PERSISTENT_LINEAGE', points: 0, detail: !effects.some(e => e.includes('approval') || e.includes('deny')) && effects.every(e => e.includes('allow')) ? 'operator-authorized destination' : 'sensitive session requires review' });
+    if (lineageEffects) {
+      if (lineageEffects.some(e => e.includes('deny'))) reasons.push('LINEAGE_DENIED');
+      else if (!explicitAllowDeclassified) forceApproval = true;
+      factors.push({ code: 'PERSISTENT_LINEAGE', points: 0, detail: explicitAllowDeclassified ? 'operator-authorized destination' : 'sensitive session requires review' });
     }
     if (mandate.trustedTargets.includes(parsed.tool)) {
       // Read-only network calls remain constrained by their reviewed allow scope. Calls carrying
