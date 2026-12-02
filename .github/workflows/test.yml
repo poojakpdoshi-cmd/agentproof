@@ -17,5 +17,26 @@ jobs:
         with:
           node-version: '24'
           package-manager-cache: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
       - run: npm ci --ignore-scripts --no-audit --no-fund
+      - run: npm run typecheck
       - run: npm test
+      - run: npm pack --dry-run
+      - name: Run real AgentProof 2.0 MCP demonstration
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          rm -rf competition-demo-proof
+          npm run demo:v2 -- --out competition-demo-proof
+          node src/verify-evidence.ts competition-demo-proof/evidence.jsonl --pubkey competition-demo-proof/ed25519-pub.pem --require-sig
+      - name: Verify Python SDK integration
+        run: python -m unittest discover -s python/tests -v
+      - name: Verify Docker isolation backend
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          image="alpine:3.22.2@sha256:4b7ce07002c69e8f3d704a9c5d6fd3053be500b7f1c69fc0d80990c2ad8dd412"
+          docker pull "$image"
+          AGENTPROOF_RUN_DOCKER_TESTS=1 AGENTPROOF_SANDBOX_IMAGE="$image" npm run test:sandbox:docker

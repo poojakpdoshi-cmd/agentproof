@@ -1,30 +1,99 @@
 {
-  "name": "agentproof",
-  "version": "0.0.0",
-  "description": "Default-deny agent permission simulator and audited MCP stdio proxy with a Red/Blue agent lab",
+  "name": "@poojakpdoshi/agentproof",
+  "version": "2.0.0",
+  "description": "Intent-aware runtime security platform for AI agent tool calls: unified AgentProofRuntime, IBACT capabilities, MCP Sentinel, MemoryGuard, SQLite WAL state, tamper-evident Ed25519 ledger, and Python/Node SDKs",
   "private": true,
   "type": "module",
   "license": "Apache-2.0",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    },
+    "./sdk": {
+      "types": "./dist/sdk/agentproof.d.ts",
+      "import": "./dist/sdk/agentproof.js"
+    },
+    "./runtime": {
+      "types": "./dist/security/runtime.d.ts",
+      "import": "./dist/security/runtime.js"
+    },
+    "./proxy": {
+      "types": "./dist/mcp-proxy.d.ts",
+      "import": "./dist/mcp-proxy.js"
+    },
+    "./bridge": {
+      "types": "./dist/runtime-bridge.d.ts",
+      "import": "./dist/runtime-bridge.js"
+    },
+    "./firewall": {
+      "types": "./dist/guard/firewall.d.ts",
+      "import": "./dist/guard/firewall.js"
+    },
+    "./state": {
+      "types": "./dist/security/state-store.d.ts",
+      "import": "./dist/security/state-store.js"
+    }
+  },
+  "bin": {
+    "agentproof": "./dist/cli.js",
+    "agentproof-setup": "./dist/setup.js",
+    "agentproof-proxy": "./dist/mcp-proxy.js",
+    "agentproof-bridge": "./dist/runtime-bridge.js",
+    "agentproof-dashboard": "./dist/dashboard/server.js",
+    "agentproof-verify": "./dist/verify-evidence.js"
+  },
+  "files": [
+    "dist/**/*",
+    "src/dashboard/*.html",
+    "src/dashboard/*.css",
+    "src/dashboard/*.js",
+    "LICENSE",
+    "README.md"
+  ],
   "engines": {
     "node": ">=24.0.0"
   },
   "scripts": {
+    "build": "tsc -p tsconfig.build.json",
+    "prepack": "npm run build",
     "start": "node src/cli.ts",
+    "setup": "node src/setup.ts",
     "proxy": "node src/mcp-proxy.ts",
+    "bridge": "node src/runtime-bridge.ts",
     "test": "node --test test/*.test.ts",
     "benchmark": "node benchmarks/security.ts",
     "benchmark:stdio": "node benchmarks/stdio.ts",
     "agents:live": "node --env-file-if-exists=.env agents/band.ts",
     "agents:offline": "node agents/offline.ts",
-    "demo:e2e": "node agents/e2e.ts"
+    "demo:e2e": "node agents/e2e.ts",
+    "demo": "node demo/attack-demo.ts",
+    "demo:security-journey": "node demo/security-journey.ts",
+    "demo:v2": "node demo/agentproof2-demo.ts",
+    "demo:v3": "node demo/live-grand-prize-demo.ts",
+    "eval:v2": "node benchmarks/eval2/run-eval.ts",
+    "demo:live": "node demo/live.ts",
+    "dashboard": "node src/dashboard/server.ts --evidence docs/demo/evidence.jsonl --mode \"DEMO (scripted agent, synthetic data)\"",
+    "verify": "node src/verify-evidence.ts",
+    "benchmark:guard": "node --expose-gc benchmarks/guard.ts",
+    "benchmark:repair:phase3": "node benchmarks/repair-phase3.ts",
+    "benchmark:validation:phase4": "node benchmarks/validation/phase4.ts",
+    "benchmark:validation:phase5": "node benchmarks/validation/phase5.ts",
+    "test:security-modules": "node --test test/security-modules.test.ts",
+    "test:sandbox:docker": "node --test test/integration/sandbox-docker.test.ts",
+    "benchmark:security-modules": "node benchmarks/security-modules.ts",
+    "typecheck": "tsc -p ."
   },
   "devDependencies": {
     "@microsoft/agent-governance-sdk": "5.0.0",
     "@modelcontextprotocol/client": "2.4.0",
-    "@modelcontextprotocol/sdk": "1.32.2",
-    "@modelcontextprotocol/server": "2.4.0"
+    "@modelcontextprotocol/server": "2.4.0",
+    "@types/node": "^24.19.2",
+    "typescript": "^6.0.3"
   },
   "dependencies": {
-    "@band-ai/sdk": "1.0.0"
+    "@band-ai/sdk": "1.0.0",
+    "@modelcontextprotocol/sdk": "1.32.2",
+    "jose": "6.2.18"
   }
 }

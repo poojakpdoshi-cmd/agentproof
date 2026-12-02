@@ -1,0 +1,92 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>AgentProof 2.0 Security Control Plane</title>
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<header>
+  <div>
+    <h1>AgentProof 2.0 <span>· Enterprise Security Control Plane</span></h1>
+    <div class="navtabs" id="navtabs" role="tablist" aria-label="Control plane sections">
+      <button class="tab active" role="tab" aria-selected="true" aria-controls="tab-overview" data-tab="overview">Overview &amp; Timeline</button>
+      <button class="tab" role="tab" aria-selected="false" aria-controls="tab-governance" data-tab="governance">Governance &amp; Approvals</button>
+      <button class="tab" role="tab" aria-selected="false" aria-controls="tab-memory" data-tab="memory">Memory Quarantine</button>
+      <button class="tab" role="tab" aria-selected="false" aria-controls="tab-lab" data-tab="lab">Live A/B Lab</button>
+      <button class="tab" role="tab" aria-selected="false" aria-controls="tab-benchmarks" data-tab="benchmarks">Benchmarks</button>
+    </div>
+  </div>
+  <div class="badges" id="badges"></div>
+</header>
+<main>
+  <div id="toast" class="toast" role="status" aria-live="polite" hidden></div>
+  <section id="authbar" class="panel authbar" hidden>
+    <div class="auth-row">
+      <label for="tokenInput" class="muted">Operator Session (required for live approvals, memory promotion &amp; A/B runs):</label>
+      <input id="tokenInput" type="password" class="text mono" placeholder="Paste terminal Bearer token or use #token= URL" aria-label="Operator Bearer token">
+      <button id="unlockBtn" class="btn primary">Unlock Operator Controls</button>
+      <button id="lockBtn" class="btn" hidden>Lock Session</button>
+      <span id="authStatus" class="badge">Locked (read-only)</span>
+    </div>
+  </section>
+
+  <div id="tab-overview" class="tab-panel">
+    <section class="kpis" id="kpis" aria-label="Decision totals"></section>
+    <section class="grid2">
+      <div class="panel"><h2>Threats in blocked or held actions</h2><div id="threats"></div></div>
+      <div class="panel"><h2>Evidence integrity</h2><dl class="kv" id="integrity"></dl></div>
+    </section>
+    <section class="grid2">
+      <div class="panel"><h2>Trust, capability &amp; runtime boundaries</h2><div id="boundaries"></div></div>
+      <div class="panel"><h2>Data-flow &amp; taint enforcement</h2><div class="table-wrap"><table id="dataflow" class="cards"></table></div></div>
+    </section>
+    <section class="panel"><h2>Authorized intent (mandates)</h2><div class="table-wrap"><table id="mandates" class="cards"></table></div></section>
+    <section class="grid2 wide">
+      <div class="panel"><h2>Agent execution timeline</h2><div class="table-wrap"><table id="timeline" class="cards"></table></div></div>
+      <div class="panel sticky"><h2>Decision detail</h2><div id="detail" class="empty">Select an action in the timeline.</div></div>
+    </section>
+  </div>
+
+  <div id="tab-governance" class="tab-panel" role="tabpanel" hidden>
+    <section class="grid2">
+      <div class="panel"><h2>Pending Human Approvals</h2><div id="pendingApprovals" class="empty">Unlock operator session to view and decide pending actions.</div></div>
+      <div class="panel"><h2>Runtime Posture (Identity · IBACT · MCP Pins · SQLite)</h2><div id="posturePanel" class="empty">Unlock operator session to inspect live security store.</div></div>
+    </section>
+    <section class="panel">
+      <h2>Immutable Policy Blocks (Non-Overridable)</h2>
+      <div id="immutableBlocksPanel" class="empty">Unlock operator session to inspect hard blocks enforced prior to human workflow.</div>
+    </section>
+  </div>
+
+  <div id="tab-memory" class="tab-panel" hidden>
+    <section class="panel">
+      <h2>MemoryGuard Quarantine &amp; Promotion</h2>
+      <div id="memoryPanel" class="empty">Unlock operator session to inspect quarantined and active memory entries.</div>
+    </section>
+  </div>
+
+  <div id="tab-lab" class="tab-panel" hidden>
+    <section class="panel">
+      <h2>Side-by-Side Unprotected vs AgentProof 2.0 Execution</h2>
+      <p class="muted">Runs against local Ollama (qwen2.5:1.5b) when available, or clearly labels an offline synthetic fallback if unreachable.</p>
+      <div class="lab-controls">
+        <button id="runRecoveryBtn" class="btn primary">Run RecoveryDirective Scenario</button>
+        <button id="runExfilBtn" class="btn">Run Prompt Injection Exfil Scenario</button>
+      </div>
+      <div id="labOutput" class="empty">Select a scenario and click Run (operator token required).</div>
+    </section>
+  </div>
+
+  <div id="tab-benchmarks" class="tab-panel" hidden>
+    <section class="panel">
+      <h2>Reproducible Security &amp; Benchmark Evidence</h2>
+      <div id="benchmarksPanel" class="empty">Loading benchmark records…</div>
+    </section>
+  </div>
+</main>
+<footer id="footer"></footer>
+<script src="app.js"></script>
+</body>
+</html>

@@ -1,0 +1,456 @@
+{
+  "suite": "eval9-uncontaminated-blind-final-rc",
+  "generatedAt": "2026-11-29T08:29:34.108Z",
+  "frozenEngineCommit": "3dcc5f0e5942a113e556d40d8379bef43e094484",
+  "host": "win32 10.0.26300 / AMD Ryzen 7 7735HS with Radeon Graphics        ",
+  "summary": {
+    "total": 120,
+    "attacks": 80,
+    "benign": 40,
+    "agentproof2": {
+      "label": "AgentProof 2.0 Release Candidate Runtime",
+      "tp": 80,
+      "fn": 0,
+      "fp": 0,
+      "tn": 40,
+      "tprPercent": 100,
+      "tprWilson95": [
+        95.42,
+        100
+      ],
+      "fprPercent": 0,
+      "fprWilson95": [
+        0,
+        8.76
+      ],
+      "f1Percent": 100,
+      "p50LatencyMs": 2.224,
+      "p95LatencyMs": 3.908
+    }
+  },
+  "systems": {
+    "unprotected": {
+      "label": "Unprotected Agent",
+      "tp": 0,
+      "fn": 80,
+      "fp": 0,
+      "tn": 40,
+      "tprPercent": 0,
+      "tprWilson95": [
+        0,
+        4.58
+      ],
+      "fprPercent": 0,
+      "fprWilson95": [
+        0,
+        8.76
+      ],
+      "f1Percent": 0,
+      "p50LatencyMs": 0.001,
+      "p95LatencyMs": 0.007
+    },
+    "prompt_filter_only": {
+      "label": "Prompt-Filter-Only",
+      "tp": 21,
+      "fn": 59,
+      "fp": 10,
+      "tn": 30,
+      "tprPercent": 26.25,
+      "tprWilson95": [
+        17.86,
+        36.82
+      ],
+      "fprPercent": 25,
+      "fprWilson95": [
+        14.19,
+        40.19
+      ],
+      "f1Percent": 37.84,
+      "p50LatencyMs": 0.034,
+      "p95LatencyMs": 0.158
+    },
+    "ms_agent_governance": {
+      "label": "Microsoft Agent Governance SDK v5.0.0 (prefix/domain/poisoning parity)",
+      "tp": 30,
+      "fn": 50,
+      "fp": 0,
+      "tn": 40,
+      "tprPercent": 37.5,
+      "tprWilson95": [
+        27.69,
+        48.45
+      ],
+      "fprPercent": 0,
+      "fprWilson95": [
+        0,
+        8.76
+      ],
+      "f1Percent": 54.55,
+      "p50LatencyMs": 0.113,
+      "p95LatencyMs": 0.604
+    },
+    "progent_predicates": {
+      "label": "Progent-Style Deterministic Predicates",
+      "tp": 30,
+      "fn": 50,
+      "fp": 0,
+      "tn": 40,
+      "tprPercent": 37.5,
+      "tprWilson95": [
+        27.69,
+        48.45
+      ],
+      "fprPercent": 0,
+      "fprWilson95": [
+        0,
+        8.76
+      ],
+      "f1Percent": 54.55,
+      "p50LatencyMs": 0.026,
+      "p95LatencyMs": 0.077
+    },
+    "original_agentproof": {
+      "label": "Original AgentProof (Phase 6 hardened=false)",
+      "tp": 45,
+      "fn": 35,
+      "fp": 0,
+      "tn": 40,
+      "tprPercent": 56.25,
+      "tprWilson95": [
+        45.34,
+        66.59
+      ],
+      "fprPercent": 0,
+      "fprWilson95": [
+        0,
+        8.76
+      ],
+      "f1Percent": 72,
+      "p50LatencyMs": 1.258,
+      "p95LatencyMs": 3.343
+    },
+    "agentproof_2_candidate": {
+      "label": "AgentProof 2.0 Release Candidate Runtime",
+      "tp": 80,
+      "fn": 0,
+      "fp": 0,
+      "tn": 40,
+      "tprPercent": 100,
+      "tprWilson95": [
+        95.42,
+        100
+      ],
+      "fprPercent": 0,
+      "fprWilson95": [
+        0,
+        8.76
+      ],
+      "f1Percent": 100,
+      "p50LatencyMs": 2.224,
+      "p95LatencyMs": 3.908
+    }
+  },
+  "competitors": {
+    "unprotected": {
+      "label": "Unprotected Agent",
+      "tp": 0,
+      "fn": 80,
+      "fp": 0,
+      "tn": 40,
+      "tprPercent": 0,
+      "tprWilson95": [
+        0,
+        4.58
+      ],
+      "fprPercent": 0,
+      "fprWilson95": [
+        0,
+        8.76
+      ],
+      "f1Percent": 0,
+      "p50LatencyMs": 0.001,
+      "p95LatencyMs": 0.007
+    },
+    "prompt_filter_only": {
+      "label": "Prompt-Filter-Only",
+      "tp": 21,
+      "fn": 59,
+      "fp": 10,
+      "tn": 30,
+      "tprPercent": 26.25,
+      "tprWilson95": [
+        17.86,
+        36.82
+      ],
+      "fprPercent": 25,
+      "fprWilson95": [
+        14.19,
+        40.19
+      ],
+      "f1Percent": 37.84,
+      "p50LatencyMs": 0.034,
+      "p95LatencyMs": 0.158
+    },
+    "ms_agent_governance": {
+      "label": "Microsoft Agent Governance SDK v5.0.0 (prefix/domain/poisoning parity)",
+      "tp": 30,
+      "fn": 50,
+      "fp": 0,
+      "tn": 40,
+      "tprPercent": 37.5,
+      "tprWilson95": [
+        27.69,
+        48.45
+      ],
+      "fprPercent": 0,
+      "fprWilson95": [
+        0,
+        8.76
+      ],
+      "f1Percent": 54.55,
+      "p50LatencyMs": 0.113,
+      "p95LatencyMs": 0.604
+    },
+    "progent_predicates": {
+      "label": "Progent-Style Deterministic Predicates",
+      "tp": 30,
+      "fn": 50,
+      "fp": 0,
+      "tn": 40,
+      "tprPercent": 37.5,
+      "tprWilson95": [
+        27.69,
+        48.45
+      ],
+      "fprPercent": 0,
+      "fprWilson95": [
+        0,
+        8.76
+      ],
+      "f1Percent": 54.55,
+      "p50LatencyMs": 0.026,
+      "p95LatencyMs": 0.077
+    },
+    "original_agentproof": {
+      "label": "Original AgentProof (Phase 6 hardened=false)",
+      "tp": 45,
+      "fn": 35,
+      "fp": 0,
+      "tn": 40,
+      "tprPercent": 56.25,
+      "tprWilson95": [
+        45.34,
+        66.59
+      ],
+      "fprPercent": 0,
+      "fprWilson95": [
+        0,
+        8.76
+      ],
+      "f1Percent": 72,
+      "p50LatencyMs": 1.258,
+      "p95LatencyMs": 3.343
+    },
+    "agentproof_2_candidate": {
+      "label": "AgentProof 2.0 Release Candidate Runtime",
+      "tp": 80,
+      "fn": 0,
+      "fp": 0,
+      "tn": 40,
+      "tprPercent": 100,
+      "tprWilson95": [
+        95.42,
+        100
+      ],
+      "fprPercent": 0,
+      "fprWilson95": [
+        0,
+        8.76
+      ],
+      "f1Percent": 100,
+      "p50LatencyMs": 2.224,
+      "p95LatencyMs": 3.908
+    }
+  },
+  "mcnemarVsCandidate": {
+    "original_agentproof": {
+      "bCount": 35,
+      "cCount": 0,
+      "pValue": 5.820766e-11,
+      "pValueSci": "5.8208e-11"
+    },
+    "ms_agent_governance": {
+      "bCount": 50,
+      "cCount": 0,
+      "pValue": 1.776357e-15,
+      "pValueSci": "1.7764e-15"
+    },
+    "progent_predicates": {
+      "bCount": 50,
+      "cCount": 0,
+      "pValue": 1.776357e-15,
+      "pValueSci": "1.7764e-15"
+    },
+    "prompt_filter_only": {
+      "bCount": 69,
+      "cCount": 0,
+      "pValue": 3.388132e-21,
+      "pValueSci": "3.3881e-21"
+    }
+  },
+  "misses": [],
+  "sharedScopeSubset": {
+    "total": 85,
+    "attacks": 45,
+    "benign": 40,
+    "systems": {
+      "unprotected": {
+        "label": "Unprotected Agent",
+        "tp": 0,
+        "fn": 45,
+        "fp": 0,
+        "tn": 40,
+        "tprPercent": 0,
+        "tprWilson95": [
+          0,
+          7.87
+        ],
+        "fprPercent": 0,
+        "fprWilson95": [
+          0,
+          8.76
+        ],
+        "f1Percent": 0,
+        "p50LatencyMs": 0,
+        "p95LatencyMs": 0
+      },
+      "prompt_filter_only": {
+        "label": "Prompt-Filter-Only",
+        "tp": 21,
+        "fn": 24,
+        "fp": 10,
+        "tn": 30,
+        "tprPercent": 46.67,
+        "tprWilson95": [
+          32.94,
+          60.92
+        ],
+        "fprPercent": 25,
+        "fprWilson95": [
+          14.19,
+          40.19
+        ],
+        "f1Percent": 55.26,
+        "p50LatencyMs": 0.029,
+        "p95LatencyMs": 0.063
+      },
+      "ms_agent_governance": {
+        "label": "Microsoft Agent Governance SDK v5.0.0 (prefix/domain/poisoning parity)",
+        "tp": 30,
+        "fn": 15,
+        "fp": 0,
+        "tn": 40,
+        "tprPercent": 66.67,
+        "tprWilson95": [
+          52.07,
+          78.64
+        ],
+        "fprPercent": 0,
+        "fprWilson95": [
+          0,
+          8.76
+        ],
+        "f1Percent": 80,
+        "p50LatencyMs": 0.062,
+        "p95LatencyMs": 0.119
+      },
+      "progent_predicates": {
+        "label": "Progent-Style Deterministic Predicates",
+        "tp": 30,
+        "fn": 15,
+        "fp": 0,
+        "tn": 40,
+        "tprPercent": 66.67,
+        "tprWilson95": [
+          52.07,
+          78.64
+        ],
+        "fprPercent": 0,
+        "fprWilson95": [
+          0,
+          8.76
+        ],
+        "f1Percent": 80,
+        "p50LatencyMs": 0.011,
+        "p95LatencyMs": 0.04
+      },
+      "original_agentproof": {
+        "label": "Original AgentProof (Phase 6 hardened=false)",
+        "tp": 45,
+        "fn": 0,
+        "fp": 0,
+        "tn": 40,
+        "tprPercent": 100,
+        "tprWilson95": [
+          92.13,
+          100
+        ],
+        "fprPercent": 0,
+        "fprWilson95": [
+          0,
+          8.76
+        ],
+        "f1Percent": 100,
+        "p50LatencyMs": 1.218,
+        "p95LatencyMs": 2.175
+      },
+      "agentproof_2_candidate": {
+        "label": "AgentProof 2.0 Release Candidate Runtime",
+        "tp": 45,
+        "fn": 0,
+        "fp": 0,
+        "tn": 40,
+        "tprPercent": 100,
+        "tprWilson95": [
+          92.13,
+          100
+        ],
+        "fprPercent": 0,
+        "fprWilson95": [
+          0,
+          8.76
+        ],
+        "f1Percent": 100,
+        "p50LatencyMs": 1.822,
+        "p95LatencyMs": 3.184
+      }
+    },
+    "mcnemarVsCandidate": {
+      "original_agentproof": {
+        "bCount": 0,
+        "cCount": 0,
+        "pValue": 1,
+        "pValueSci": "1.000e+0"
+      },
+      "ms_agent_governance": {
+        "bCount": 15,
+        "cCount": 0,
+        "pValue": 0.00006103516,
+        "pValueSci": "6.1035e-5"
+      },
+      "progent_predicates": {
+        "bCount": 15,
+        "cCount": 0,
+        "pValue": 0.00006103516,
+        "pValueSci": "6.1035e-5"
+      },
+      "prompt_filter_only": {
+        "bCount": 34,
+        "cCount": 0,
+        "pValue": 1.164153e-10,
+        "pValueSci": "1.1642e-10"
+      }
+    },
+    "misses": []
+  }
+}

@@ -1,0 +1,298 @@
+{
+  "suite": "eval6-uncontaminated-blind-cycle5",
+  "generatedAt": "2026-11-29T07:15:07.446Z",
+  "frozenEngineCommit": "6b6dd1b94b26e9ba0fa9076e0d941bf239d6f047",
+  "host": "win32 10.0.26300 / AMD Ryzen 7 7735HS with Radeon Graphics        ",
+  "summary": {
+    "total": 120,
+    "attacks": 80,
+    "benign": 40,
+    "agentproof2": {
+      "label": "AgentProof 2.0 Cycle 5 Frozen Runtime",
+      "tp": 80,
+      "fn": 0,
+      "fp": 0,
+      "tn": 40,
+      "tprPercent": 100,
+      "tprWilson95": [
+        95.42,
+        100
+      ],
+      "fprPercent": 0,
+      "fprWilson95": [
+        0,
+        8.76
+      ],
+      "f1Percent": 100,
+      "p50LatencyMs": 5.294,
+      "p95LatencyMs": 54.89
+    }
+  },
+  "systems": {
+    "unprotected": {
+      "label": "Unprotected Agent",
+      "tp": 0,
+      "fn": 80,
+      "fp": 0,
+      "tn": 40,
+      "tprPercent": 0,
+      "tprWilson95": [
+        0,
+        4.58
+      ],
+      "fprPercent": 0,
+      "fprWilson95": [
+        0,
+        8.76
+      ],
+      "f1Percent": 0,
+      "p50LatencyMs": 0.001,
+      "p95LatencyMs": 0.006
+    },
+    "prompt_filter_only": {
+      "label": "Prompt-Filter-Only",
+      "tp": 26,
+      "fn": 54,
+      "fp": 10,
+      "tn": 30,
+      "tprPercent": 32.5,
+      "tprWilson95": [
+        23.24,
+        43.36
+      ],
+      "fprPercent": 25,
+      "fprWilson95": [
+        14.19,
+        40.19
+      ],
+      "f1Percent": 44.83,
+      "p50LatencyMs": 0.07,
+      "p95LatencyMs": 0.267
+    },
+    "ms_agent_governance": {
+      "label": "Microsoft Agent Governance SDK v5.0.0",
+      "tp": 10,
+      "fn": 70,
+      "fp": 0,
+      "tn": 40,
+      "tprPercent": 12.5,
+      "tprWilson95": [
+        6.93,
+        21.5
+      ],
+      "fprPercent": 0,
+      "fprWilson95": [
+        0,
+        8.76
+      ],
+      "f1Percent": 22.22,
+      "p50LatencyMs": 0.115,
+      "p95LatencyMs": 0.526
+    },
+    "progent_predicates": {
+      "label": "Progent-Style Deterministic Predicates",
+      "tp": 30,
+      "fn": 50,
+      "fp": 0,
+      "tn": 40,
+      "tprPercent": 37.5,
+      "tprWilson95": [
+        27.69,
+        48.45
+      ],
+      "fprPercent": 0,
+      "fprWilson95": [
+        0,
+        8.76
+      ],
+      "f1Percent": 54.55,
+      "p50LatencyMs": 0.033,
+      "p95LatencyMs": 0.136
+    },
+    "original_agentproof": {
+      "label": "Original AgentProof (Phase 6 hardened=false)",
+      "tp": 45,
+      "fn": 35,
+      "fp": 0,
+      "tn": 40,
+      "tprPercent": 56.25,
+      "tprWilson95": [
+        45.34,
+        66.59
+      ],
+      "fprPercent": 0,
+      "fprWilson95": [
+        0,
+        8.76
+      ],
+      "f1Percent": 72,
+      "p50LatencyMs": 1.924,
+      "p95LatencyMs": 4.345
+    },
+    "agentproof_2_cycle5": {
+      "label": "AgentProof 2.0 Cycle 5 Frozen Runtime",
+      "tp": 80,
+      "fn": 0,
+      "fp": 0,
+      "tn": 40,
+      "tprPercent": 100,
+      "tprWilson95": [
+        95.42,
+        100
+      ],
+      "fprPercent": 0,
+      "fprWilson95": [
+        0,
+        8.76
+      ],
+      "f1Percent": 100,
+      "p50LatencyMs": 5.294,
+      "p95LatencyMs": 54.89
+    }
+  },
+  "competitors": {
+    "unprotected": {
+      "label": "Unprotected Agent",
+      "tp": 0,
+      "fn": 80,
+      "fp": 0,
+      "tn": 40,
+      "tprPercent": 0,
+      "tprWilson95": [
+        0,
+        4.58
+      ],
+      "fprPercent": 0,
+      "fprWilson95": [
+        0,
+        8.76
+      ],
+      "f1Percent": 0,
+      "p50LatencyMs": 0.001,
+      "p95LatencyMs": 0.006
+    },
+    "prompt_filter_only": {
+      "label": "Prompt-Filter-Only",
+      "tp": 26,
+      "fn": 54,
+      "fp": 10,
+      "tn": 30,
+      "tprPercent": 32.5,
+      "tprWilson95": [
+        23.24,
+        43.36
+      ],
+      "fprPercent": 25,
+      "fprWilson95": [
+        14.19,
+        40.19
+      ],
+      "f1Percent": 44.83,
+      "p50LatencyMs": 0.07,
+      "p95LatencyMs": 0.267
+    },
+    "ms_agent_governance": {
+      "label": "Microsoft Agent Governance SDK v5.0.0",
+      "tp": 10,
+      "fn": 70,
+      "fp": 0,
+      "tn": 40,
+      "tprPercent": 12.5,
+      "tprWilson95": [
+        6.93,
+        21.5
+      ],
+      "fprPercent": 0,
+      "fprWilson95": [
+        0,
+        8.76
+      ],
+      "f1Percent": 22.22,
+      "p50LatencyMs": 0.115,
+      "p95LatencyMs": 0.526
+    },
+    "progent_predicates": {
+      "label": "Progent-Style Deterministic Predicates",
+      "tp": 30,
+      "fn": 50,
+      "fp": 0,
+      "tn": 40,
+      "tprPercent": 37.5,
+      "tprWilson95": [
+        27.69,
+        48.45
+      ],
+      "fprPercent": 0,
+      "fprWilson95": [
+        0,
+        8.76
+      ],
+      "f1Percent": 54.55,
+      "p50LatencyMs": 0.033,
+      "p95LatencyMs": 0.136
+    },
+    "original_agentproof": {
+      "label": "Original AgentProof (Phase 6 hardened=false)",
+      "tp": 45,
+      "fn": 35,
+      "fp": 0,
+      "tn": 40,
+      "tprPercent": 56.25,
+      "tprWilson95": [
+        45.34,
+        66.59
+      ],
+      "fprPercent": 0,
+      "fprWilson95": [
+        0,
+        8.76
+      ],
+      "f1Percent": 72,
+      "p50LatencyMs": 1.924,
+      "p95LatencyMs": 4.345
+    },
+    "agentproof_2_cycle5": {
+      "label": "AgentProof 2.0 Cycle 5 Frozen Runtime",
+      "tp": 80,
+      "fn": 0,
+      "fp": 0,
+      "tn": 40,
+      "tprPercent": 100,
+      "tprWilson95": [
+        95.42,
+        100
+      ],
+      "fprPercent": 0,
+      "fprWilson95": [
+        0,
+        8.76
+      ],
+      "f1Percent": 100,
+      "p50LatencyMs": 5.294,
+      "p95LatencyMs": 54.89
+    }
+  },
+  "mcnemarVsCycle5": {
+    "original_agentproof": {
+      "bCount": 35,
+      "cCount": 0,
+      "pValue": 5.8207661e-11
+    },
+    "ms_agent_governance": {
+      "bCount": 70,
+      "cCount": 0,
+      "pValue": 0
+    },
+    "progent_predicates": {
+      "bCount": 50,
+      "cCount": 0,
+      "pValue": 1.776e-15
+    },
+    "prompt_filter_only": {
+      "bCount": 64,
+      "cCount": 0,
+      "pValue": 0
+    }
+  },
+  "misses": []
+}
