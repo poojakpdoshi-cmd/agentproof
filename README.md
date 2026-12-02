@@ -24,16 +24,16 @@
 
 ```sh
 # 1. Clone release candidate branch (without running lifecycle install scripts)
-git clone --branch agentproof-2/takeover https://github.com/poojakpdoshi-cmd/agentproof.git
+git clone --branch agentproof-2/enterprise-adoption https://github.com/poojakpdoshi-cmd/agentproof.git
 cd agentproof
 npm ci --ignore-scripts --no-audit --no-fund
 
-# 2. Typecheck, build installable dist/ ESM + TypeScript declarations, and run full Node suite (216 tests)
+# 2. Typecheck, build installable dist/ ESM + TypeScript declarations, and run full Node suite (219 tests)
 npm run typecheck
 npm run build
 npm test
 
-# 3. Verify Python SDK & concurrent JSON-RPC multiplexer (5 integration/concurrency tests)
+# 3. Verify Python SDK & concurrent JSON-RPC multiplexer (6 integration/concurrency tests)
 python -m unittest discover -s python/tests -v
 
 # 4. Run live / deterministic Grand-Prize E2E demo + offline Ed25519 ledger verification
