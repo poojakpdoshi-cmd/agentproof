@@ -1,5 +1,5 @@
 {
-  "name": "agentproof",
+  "name": "@poojakpdoshi/agentproof",
   "version": "2.0.0",
   "description": "Intent-aware runtime security platform for AI agent tool calls: unified AgentProofRuntime, IBACT capabilities, MCP Sentinel, MemoryGuard, SQLite WAL state, tamper-evident Ed25519 ledger, and Python/Node SDKs",
   "private": true,
