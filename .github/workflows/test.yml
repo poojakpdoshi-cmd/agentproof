@@ -24,6 +24,13 @@ jobs:
       - run: npm run typecheck
       - run: npm test
       - run: npm pack --dry-run
+      - name: Run real AgentProof 2.0 MCP demonstration
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          rm -rf competition-demo-proof
+          npm run demo:v2 -- --out competition-demo-proof
+          node src/verify-evidence.ts competition-demo-proof/evidence.jsonl --pubkey competition-demo-proof/ed25519-pub.pem --require-sig
       - name: Verify Python SDK integration
         run: python -m unittest discover -s python/tests -v
       - name: Verify Docker isolation backend
