@@ -40,3 +40,39 @@ jobs:
           image="alpine:3.22.2@sha256:4b7ce07002c69e8f3d704a9c5d6fd3053be500b7f1c69fc0d80990c2ad8dd412"
           docker pull "$image"
           AGENTPROOF_RUN_DOCKER_TESTS=1 AGENTPROOF_SANDBOX_IMAGE="$image" npm run test:sandbox:docker
+  security:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v7
+        with:
+          node-version: '24'
+          package-manager-cache: false
+      # setup-uv publishes no floating major tags after v7, so the release commit is pinned.
+      # uv itself is pinned and checked against the checksum bundled with that release.
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          version: '0.11.32'
+          require-checksums: true
+          python-version: '3.12'
+          enable-cache: false
+      - run: npm ci --ignore-scripts --no-audit --no-fund
+      - name: Secret scan (fails on findings outside security/secret-scan-baseline.json)
+        run: npm run security:credentials
+      - name: Audit production dependencies
+        run: npm run security:deps
+      - name: Semgrep project rules and rule self-tests
+        # The script passes --metrics off; the environment repeats it and skips the version check,
+        # so the scan sends nothing to Semgrep's servers.
+        env:
+          SEMGREP_SEND_METRICS: 'off'
+          SEMGREP_ENABLE_VERSION_CHECK: 'false'
+        run: npm run security:semgrep
+      - name: ReDoS audit (informational)
+        # Non-blocking: it still reports the known bounded findings T-O1..T-O4
+        # (docs/agentproof-2/VULNERABILITY_REGISTER.md).
+        continue-on-error: true
+        run: npm run security:redos
