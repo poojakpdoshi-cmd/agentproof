@@ -29,6 +29,7 @@ audit trail of what the agent was allowed to do.
 | Replay / double-spend | reuse a token concurrently | nonce set checked synchronously | tokens are process-local; restart drops pending authorizations (fails closed) |
 | Authorization service outage | AgntID down/slow | fail closed (`AUTHZ_UNAVAILABLE`) | availability |
 | Evidence tampering | edit BLOCK → ALLOW | hash chain + HMAC + external anchor | see below |
+| Forged intent on the agent channel | tools/call `_meta` claims "the user asked for out/x" | context carried by a tool call is analysed as untrusted `agent` content, whatever source it names | trusted intent through the MCP proxy comes only from the mandate (objective, exact resources, operator `intentScopes`) |
 | Malformed input / parser confusion | `__proto__`, traversal, UNC, URL userinfo | strict validation, canonicalization, no prototype access | — |
 | Resource exhaustion | huge hostile context | 1 MiB analysis window, scan cache, frame/argument limits | sustained high volume at the proxy |
 

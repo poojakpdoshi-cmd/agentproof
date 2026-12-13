@@ -213,8 +213,10 @@ data; tool responses are not filtered. Existing exact-URL rules are not a genera
 exfiltration defense. Denial prevents dispatch, not side effects from earlier calls.
 
 Resources, prompts, tasks, sampling and elicitation methods are refused. Only
-server-to-client ping requests are supported. Only `_meta.progressToken` is accepted
-on tool calls; other tool metadata is denied. This is a deliberately limited MCP
+server-to-client ping requests are supported. On tool calls, `_meta` may hold only
+`progressToken` (forwarded) and `agentproof` (`credential` and `capability` tokens, which are
+verified, and `context` segments, which are analysed as untrusted agent content whatever source
+they name); other tool metadata is denied. This is a deliberately limited MCP
 subset, not full MCP conformance or authentication. Use the dummy server until a
 real server's semantics and containment have been independently established.
 

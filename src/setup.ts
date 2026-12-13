@@ -25,7 +25,75 @@ export const PRESET_NAMES: readonly PresetName[] = [
   'multi-agent',
 ];
 
-export function buildPresetBundle(preset: PresetName): {
+// Upstream MCP servers whose tool schemas the generator knows. A generated contract has to name the
+// arguments the server really takes: one that names others denies every call with INVALID_ARGUMENTS.
+export type UpstreamProfile = 'generic' | 'mcp-filesystem';
+
+const FILESYSTEM_SERVER = /(?:^|[\\/])(?:@modelcontextprotocol[\\/]server-filesystem(?:@[\w.^~-]+)?|mcp-server-filesystem(?:\.cmd|\.js)?)$/;
+
+/** Recognises the official filesystem server (`npx @modelcontextprotocol/server-filesystem DIR`) in an upstream command line. */
+export function detectUpstreamProfile(command: string, args: readonly string[]): UpstreamProfile {
+  return [command, ...args].some(part => FILESYSTEM_SERVER.test(part)) ? 'mcp-filesystem' : 'generic';
+}
+
+const fsPath = { type: 'string' as const, required: true, max: 1024 };
+const fsLines = { type: 'number' as const, required: false };
+const fsPatterns = { type: 'array' as const, required: false, max: 4096 };
+const fsContract = (tool: string, effect: 'read' | 'write', args: Contract['args'], data: string[] = []): Contract =>
+  ({ tool, effect, resource: { arg: 'path', kind: 'path' }, args: { path: fsPath, ...args }, data });
+
+/**
+ * Contracts for the tools of `@modelcontextprotocol/server-filesystem` (2.x) that take one path. Tools with two
+ * paths (move_file, copy_file) or a list of paths (read_multiple_files) have no contract, so they stay denied
+ * and hidden: a contract checks one target resource per call.
+ */
+export const FILESYSTEM_SERVER_CONTRACTS: Readonly<Record<string, Contract>> = Object.freeze({
+  read_file: fsContract('read_file', 'read', { head: fsLines, tail: fsLines }),
+  read_text_file: fsContract('read_text_file', 'read', { head: fsLines, tail: fsLines }),
+  get_file_info: fsContract('get_file_info', 'read', {}),
+  list_directory: fsContract('list_directory', 'read', {}),
+  directory_tree: fsContract('directory_tree', 'read', { excludePatterns: fsPatterns }),
+  search_files: fsContract('search_files', 'read', { pattern: { type: 'string', required: true, max: 512 }, excludePatterns: fsPatterns }),
+  write_file: fsContract('write_file', 'write', { content: { type: 'string', required: true, max: 1 << 20 } }, ['content']),
+  edit_file: fsContract('edit_file', 'write', { edits: { type: 'array', required: true, max: 1 << 20 }, dryRun: { type: 'boolean', required: false } }, ['edits']),
+  create_directory: fsContract('create_directory', 'write', {}),
+});
+
+const FS_COMPANIONS: Readonly<Record<string, readonly string[]>> = {
+  read_file: ['read_text_file', 'get_file_info'],
+  list_directory: ['directory_tree'],
+  write_file: ['edit_file', 'create_directory'],
+};
+const FS_WRITE_TOOLS = new Set(['write_file', 'edit_file', 'create_directory']);
+const FS_LISTING_TOOLS = new Set(['list_directory', 'directory_tree', 'search_files']);
+
+// Adapts a preset mandate to the filesystem server: each granted tool brings its same-effect companions
+// (read_file -> read_text_file, write_file -> edit_file), directory grants also allow listing the
+// directory itself, and file writes are not trusted-target tools. A coding agent names its own files and
+// the proxy sees no user turn, so a trusted target would deny every write. Writes stay confined to the
+// allow scope; in hardened mode a write after injected instructions needs a trusted target
+// (UNTRUSTED_TARGET), and a path taken from untrusted content scores TARGET_FROM_UNTRUSTED.
+function adaptMandateForFilesystem(mandate: Record<string, unknown>): Record<string, unknown> {
+  const allow = (mandate.allow as { tools: string[]; resources: string[]; approval?: boolean }[]).map(rule => {
+    const tools = [...new Set(rule.tools.flatMap(tool => [tool, ...(FS_COMPANIONS[tool] ?? [])]))];
+    const directories = tools.some(tool => FS_LISTING_TOOLS.has(tool))
+      ? rule.resources.filter(r => r.endsWith('/') && r.length > 1).map(r => r.slice(0, -1)) : [];
+    return { ...rule, tools, resources: [...new Set([...rule.resources, ...directories])] };
+  });
+  const trustedTargets = ((mandate.trustedTargets as string[] | undefined) ?? []).filter(tool => !FS_WRITE_TOOLS.has(tool));
+  return { ...mandate, allow, trustedTargets };
+}
+
+export function buildPresetBundle(preset: PresetName, options: { upstream?: UpstreamProfile } = {}): {
+  mandate: Record<string, unknown>;
+  contracts: Record<string, Contract>;
+} {
+  const bundle = buildGenericPresetBundle(preset);
+  if (options.upstream !== 'mcp-filesystem') return bundle;
+  return { contracts: { ...bundle.contracts, ...FILESYSTEM_SERVER_CONTRACTS }, mandate: adaptMandateForFilesystem(bundle.mandate) };
+}
+
+function buildGenericPresetBundle(preset: PresetName): {
   mandate: Record<string, unknown>;
   contracts: Record<string, Contract>;
 } {
@@ -305,7 +373,8 @@ async function main(): Promise<void> {
   }
 
   mkdirSync(outDir, { recursive: true });
-  const bundle = buildPresetBundle(preset);
+  const upstreamProfile = detectUpstreamProfile(upstreamCmd, upstreamArgs);
+  const bundle = buildPresetBundle(preset, { upstream: upstreamProfile });
   const mandateFile = join(outDir, 'mandate.json');
   const contractsFile = join(outDir, 'contracts.json');
   const stateFile = join(outDir, 'state.sqlite');
@@ -346,6 +415,7 @@ async function main(): Promise<void> {
   process.stdout.write(JSON.stringify({
     ok: true,
     preset,
+    upstreamProfile,
     validated,
     elapsedMs: Date.now() - t0,
     files: {

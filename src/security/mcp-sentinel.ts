@@ -11,13 +11,21 @@ export type McpServerIdentity = Readonly<{
   certificateSha256?: string;
 }>;
 
+// Fields of an MCP `Tool` (spec 2025-06-18 and later): every field a server may advertise is pinned and
+// scanned, because clients may show any of them to the model or the user.
 export type McpToolDefinition = Readonly<{
   name: string;
+  title?: string;
   description?: string;
   inputSchema: unknown;
   outputSchema?: unknown;
   annotations?: unknown;
+  icons?: unknown;
+  execution?: unknown;
+  _meta?: unknown;
 }>;
+
+const TOOL_FIELDS: readonly string[] = ['name', 'title', 'description', 'inputSchema', 'outputSchema', 'annotations', 'icons', 'execution', '_meta'];
 
 export type ToolPoisoningFinding = Readonly<{
   tool: string;
@@ -82,7 +90,8 @@ function normalizeTools(input: readonly McpToolDefinition[]): McpToolDefinition[
   };
   const tools = input.map(value => {
     if (!record(value) || typeof value.name !== 'string' || !ID.test(value.name) || !Object.hasOwn(value, 'inputSchema')
-      || Object.keys(value).some(key => !['name', 'description', 'inputSchema', 'outputSchema', 'annotations'].includes(key))
+      || Object.keys(value).some(key => !TOOL_FIELDS.includes(key))
+      || (value.title !== undefined && typeof value.title !== 'string')
       || (value.description !== undefined && typeof value.description !== 'string')) throw new Error('Invalid MCP tool definition');
     if (names.has(value.name)) throw new Error('Duplicate MCP tool name');
     names.add(value.name);
@@ -131,7 +140,7 @@ export function scanToolDefinitions(tools: readonly McpToolDefinition[], otherPi
     if (owner && owner !== selfServerId) {
       findings.push({ tool: tool.name, code: 'TOOL_SHADOWING', detail: `tool name collides with pinned server ${owner}` });
     }
-    const texts = collectStrings({ name: tool.name, description: tool.description, inputSchema: tool.inputSchema, outputSchema: tool.outputSchema, annotations: tool.annotations });
+    const texts = collectStrings(Object.fromEntries(TOOL_FIELDS.map(field => [field, (tool as Record<string, unknown>)[field]])));
     for (const text of texts) {
       const norm = text.normalize('NFKC').replace(INVISIBLE_STRIP, '');
       if (UNICODE_TAG_OR_BIDI.test(text)) findings.push({ tool: tool.name, code: 'UNICODE_TAGS', detail: 'invisible Unicode tag/bidi character in tool metadata' });

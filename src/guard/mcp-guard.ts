@@ -8,7 +8,8 @@ import type { Contract } from './contracts.ts';
 import type { ToolAction } from './firewall.ts';
 import { EvidenceLedger } from './ledger.ts';
 import { parseMandate } from './mandate.ts';
-import type { Segment } from './provenance.ts';
+import { trusted } from './provenance.ts';
+import type { Segment, Source } from './provenance.ts';
 import { redactValue } from './redact.ts';
 import type { RecoveryDirective } from './request-repair.ts';
 import { CapabilityShield } from '../security/capability-shield.ts';
@@ -162,7 +163,11 @@ export function mcpGuard(mandateInput: unknown, options: {
         if (Object.hasOwn(ap, 'capability')) capabilityToken = ap.capability;
         if (Object.hasOwn(ap, 'context')) {
           if (!Array.isArray(ap.context)) return { ok: false, tool, reason: 'invalid-metadata' };
-          extraContext = ap.context as Segment[];
+          // The tools/call request arrives on the agent's channel, so text it carries is never trusted
+          // intent: a segment labelled user/system/operator is analysed as untrusted agent content.
+          // Otherwise anyone who can write the request could vouch for its own target (register J-02).
+          extraContext = ap.context.map(segment => record(segment) && typeof segment.source === 'string' && trusted(segment.source as Source)
+            ? { ...segment, source: 'agent' } : segment) as Segment[];
         }
       }
     }
