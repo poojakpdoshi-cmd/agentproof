@@ -2,6 +2,7 @@ import { createServer } from 'node:http';
 import { randomBytes } from 'node:crypto';
 import type { KeyObject } from 'node:crypto';
 import { keys, record } from '../validation.ts';
+import { casePreservedPath } from '../paths.ts';
 import { safeEqual } from './canonical.ts';
 import { BUILTIN_CONTRACTS } from './contracts.ts';
 import type { Contract } from './contracts.ts';
@@ -188,6 +189,26 @@ export function mcpGuard(mandateInput: unknown, options: {
     };
   };
 
+  // Policy is decided on the canonical, lower-cased path, and that is what the ledger records. On a
+  // case-sensitive filesystem the lower-cased path names another file (README.md -> readme.md), so the
+  // path is forwarded with the agent's case when it is the authorised path up to case AND lies, case for
+  // case, inside an allow grant for the tool. Otherwise the canonical path is forwarded, which keeps a
+  // call like SRC/x.ts inside the literal src/ grant instead of creating a sibling directory (J-04).
+  const forwardArguments = (tool: string, raw: unknown, authorized: Record<string, unknown>): Record<string, unknown> => {
+    const contract = Object.hasOwn(contracts, tool) ? contracts[tool] : undefined;
+    if (!contract || contract.resource.kind !== 'path' || !record(raw)) return authorized;
+    const arg = contract.resource.arg;
+    const preserved = casePreservedPath(raw[arg]);
+    if (preserved === null || preserved === authorized[arg] || preserved.toLowerCase() !== authorized[arg]) return authorized;
+    const inGrant = mandate.allow.some(rule => (rule.tools.includes(tool) || rule.tools.includes('*')) && rule.resources.some(resource => {
+      if (resource === '*') return true;
+      const directory = resource.endsWith('/');
+      const grant = casePreservedPath(directory ? resource.slice(0, -1) : resource);
+      return grant !== null && (directory ? preserved.startsWith(grant + '/') : preserved === grant);
+    }));
+    return inGrant ? { ...authorized, [arg]: preserved } : authorized;
+  };
+
   const toGuardDecision = (tool: string, cleanedParams: Record<string, unknown>, pre: RuntimePreAuthOutcome): GuardDecision => {
     if (pre.status === 'blocked') {
       const reason = pre.stage === 'mcp'
@@ -204,7 +225,7 @@ export function mcpGuard(mandateInput: unknown, options: {
         tool,
         actionId: pre.actionId,
         action: pre.action,
-        params: { ...cleanedParams, arguments: pre.action.arguments },
+        params: { ...cleanedParams, arguments: forwardArguments(tool, cleanedParams.arguments, pre.action.arguments) },
         ...(pre.directive ? { directive: pre.directive } : {}),
       };
     }
@@ -214,7 +235,7 @@ export function mcpGuard(mandateInput: unknown, options: {
       tool,
       actionId: pre.actionId,
       action: pre.action,
-      params: { ...cleanedParams, arguments: pre.action.arguments },
+      params: { ...cleanedParams, arguments: forwardArguments(tool, cleanedParams.arguments, pre.action.arguments) },
     };
   };
 

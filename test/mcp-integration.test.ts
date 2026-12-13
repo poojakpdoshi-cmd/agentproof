@@ -4,6 +4,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { parseContractRegistry } from '../src/guard/contracts.ts';
 import { mcpGuard } from '../src/guard/mcp-guard.ts';
+import { canonicalPath, casePreservedPath } from '../src/paths.ts';
 import { McpSentinel } from '../src/security/mcp-sentinel.ts';
 import { buildPresetBundle, detectUpstreamProfile, FILESYSTEM_SERVER_CONTRACTS, PRESET_NAMES } from '../src/setup.ts';
 
@@ -104,4 +105,33 @@ test('J-03: coding agent on the filesystem server can work in scope and is conta
   assert.match(backdoor.reason, /UNTRUSTED_TARGET/);
   const after = run('write_file', { path: 'src/other.ts', content: 'export const y = 2;\n' });
   assert.equal(after.allowed, false, 'after injected instructions, writes need a trusted target');
+});
+
+test('J-04: paths are forwarded with their case inside a case-exact grant, canonical otherwise', () => {
+  assert.equal(casePreservedPath('src\\Views\\MyView.tsx'), 'src/Views/MyView.tsx');
+  assert.equal(canonicalPath('src\\Views\\MyView.tsx'), 'src/views/myview.tsx');
+  for (const bad of ['/etc/passwd', 'C:\\x', '.env', 'a/../b', 'con.txt', 'x/']) assert.equal(casePreservedPath(bad), null);
+
+  const mandate = {
+    id: 'case-forward', subject: { agent: 'a1', user: 'u1' }, objective: 'Maintain the docs and Reports', expiresAt: '2099-01-01T00:00:00Z',
+    allow: [{ tools: ['read_file'], resources: ['docs/', 'Reports/', 'README.md'] }, { tools: ['write_file'], resources: ['docs/'] }],
+    deny: [{ tools: ['*'], resources: ['docs/private/'] }],
+  };
+  const guard = mcpGuard(mandate, { hardened: true });
+  const forwarded = (name: string, args: Record<string, unknown>) => {
+    const d = guard.gate({ name, arguments: args });
+    assert.equal(d.allowed, true, `${name} ${JSON.stringify(args)}: ${d.reason}`);
+    return (d.params as { arguments: Record<string, unknown> }).arguments;
+  };
+  assert.equal(forwarded('read_file', { path: 'README.md' }).path, 'README.md');
+  assert.equal(forwarded('read_file', { path: 'docs/Guide/Setup.MD' }).path, 'docs/Guide/Setup.MD');
+  assert.equal(forwarded('read_file', { path: 'docs\\Guide\\Setup.MD' }).path, 'docs/Guide/Setup.MD');
+  assert.equal(forwarded('read_file', { path: 'Reports/Q3.md' }).path, 'Reports/Q3.md');
+  // A case variant of a granted directory is authorised (decisions are case-insensitive) but is forwarded
+  // canonically, so it lands inside the literal grant rather than in a new sibling directory.
+  assert.equal(forwarded('write_file', { path: 'DOCS/New.md', data: 'x' }).path, 'docs/new.md');
+  assert.equal(forwarded('read_file', { path: 'reports/Q3.md' }).path, 'reports/q3.md');
+  assert.equal(forwarded('write_file', { path: 'docs/Notes.md', data: 'x' }).path, 'docs/Notes.md');
+  // Deny rules still match every case variant.
+  assert.match(guard.gate({ name: 'read_file', arguments: { path: 'Docs/Private/Key.md' } }).reason, /EXPLICIT_DENY|PROTECTED/);
 });

@@ -84,8 +84,8 @@ openly in the [vulnerability register](docs/agentproof-2/VULNERABILITY_REGISTER.
   For untrusted code use the Docker executor (`--sandbox`, Linux).
 - DLP is pattern- and fingerprint-based. Paraphrased secrets, steganography and covert channels can get past it.
 - An allowed call can still do harm inside its scope (for example, a bad edit to a file in `src/`).
-- Paths are case-folded and must be relative. Absolute paths and dotfiles are refused. On
-  case-sensitive filesystems, mixed-case file names are not found yet (register `J-O1`).
+- Paths must be relative. Absolute paths and dotfiles (`.github/`) are refused. Policy compares
+  paths case-insensitively; the proxy forwards the agent's case only inside a case-exact grant.
 - State and the control plane are single-host (SQLite and loopback HTTP).
 
 Full threat model: [THREAT_MODEL.md](THREAT_MODEL.md).
