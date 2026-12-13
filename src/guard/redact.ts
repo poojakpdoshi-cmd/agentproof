@@ -37,15 +37,31 @@ const MAX_SCAN = (1 << 20) + 4096;
 
 export function findSecrets(text: string): SecretFinding[] {
   const sample = text.length > MAX_SCAN ? text.slice(0, MAX_SCAN) : text;
-  const found: SecretFinding[] = [];
+  // `found` stays sorted by start and pairwise disjoint, so it is sorted by end as well. A detector's own
+  // matches are disjoint and arrive in order, so one forward cursor finds the only earlier finding that
+  // can overlap each match. This keeps the overlap check linear (it was quadratic in the number of
+  // findings: a 1 MiB tool output dense with SSN-shaped values took ~16 s) and keeps the same findings.
+  let found: SecretFinding[] = [];
   for (const { type, pattern, accept } of DETECTORS) {
+    const added: SecretFinding[] = [];
+    let cursor = 0;
     for (const match of sample.matchAll(pattern)) {
       if (accept && !accept(match[0])) continue;
       const start = match.index!, end = start + match[0].length;
-      if (!found.some(f => start < f.end && end > f.start)) found.push({ type, start, end });
+      while (cursor < found.length && found[cursor].end <= start) cursor++;
+      if (cursor < found.length && found[cursor].start < end) continue;
+      added.push({ type, start, end });
     }
+    if (added.length) found = mergeByStart(found, added);
   }
-  return found.sort((a, b) => a.start - b.start);
+  return found;
+}
+
+function mergeByStart(a: SecretFinding[], b: SecretFinding[]): SecretFinding[] {
+  const out: SecretFinding[] = [];
+  let i = 0, j = 0;
+  while (i < a.length || j < b.length) out.push(j >= b.length || (i < a.length && a[i].start < b[j].start) ? a[i++] : b[j++]);
+  return out;
 }
 
 export const secretTypes = (text: string): string[] => [...new Set(findSecrets(text).map(f => f.type))];

@@ -1,0 +1,225 @@
+# AgentProof project rules for Semgrep (https://semgrep.dev). They encode the invariants of a
+# security product whose job is to sit between an AI agent and its tools:
+#   uvx --from semgrep==1.189.0 semgrep scan --metrics off --config security/semgrep/agentproof-rules.yml src agents scripts python/src
+#   uvx --from semgrep==1.189.0 semgrep --metrics off --test security/semgrep/    (rule self-tests)
+# or `npm run security:semgrep`. Fixtures: agentproof-rules.ts and agentproof-rules.py in this folder.
+rules:
+  - id: agentproof.child-process-shell
+    languages: [javascript, typescript]
+    severity: ERROR
+    message: >-
+      Command runs through a shell. Tool arguments in AgentProof come from agents and untrusted content,
+      so shell metacharacters become command injection. Use spawn/execFile with an argument array and
+      no `shell` option.
+    metadata: { cwe: 'CWE-78: OS Command Injection', category: security }
+    patterns:
+      - pattern-either:
+          # Bare exec/execSync are the child_process imports; RegExp#exec is always a method call.
+          - pattern: exec(...)
+          - pattern: execSync(...)
+          - pattern: $X.execSync(...)
+          - pattern: $X.exec($CMD, $OPTS, ...)
+          - patterns:
+              - pattern: $CP.exec($CMD)
+              - metavariable-regex: { metavariable: $CP, regex: '(?i)^(cp|child_?process|proc|childProc)$' }
+          - pattern: '$F(..., { ..., shell: true, ... }, ...)'
+          - pattern: '$F(..., { ..., shell: $SHELL, ... }, ...)'
+      - pattern-not: '$F(..., { ..., shell: false, ... }, ...)'
+
+  - id: agentproof.dynamic-code-execution
+    languages: [javascript, typescript]
+    severity: ERROR
+    message: >-
+      Dynamic code execution. A policy engine must never evaluate strings; parse data with JSON.parse or
+      an explicit grammar instead.
+    metadata: { cwe: 'CWE-95: Eval Injection', category: security }
+    pattern-either:
+      - pattern: eval(...)
+      - pattern: new Function(...)
+      - pattern: Function(...)
+      - pattern: setTimeout("...", ...)
+      - pattern: setInterval("...", ...)
+      - pattern: $VM.runInThisContext(...)
+      - pattern: $VM.runInNewContext(...)
+      - pattern: $VM.runInContext(...)
+
+  - id: agentproof.insecure-randomness
+    languages: [javascript, typescript]
+    severity: WARNING
+    message: >-
+      Math.random() is predictable. Approval tokens, nonces, request ids and key material must come
+      from node:crypto (randomBytes, randomUUID, randomInt).
+    metadata: { cwe: 'CWE-338: Use of Cryptographically Weak PRNG', category: security }
+    pattern: Math.random()
+
+  - id: agentproof.weak-hash
+    languages: [javascript, typescript]
+    severity: WARNING
+    message: >-
+      MD5 and SHA-1 are not collision resistant. Evidence hashes, action digests and tool-definition
+      pins use SHA-256 (src/guard/canonical.ts sha256/digest/hmac).
+    metadata: { cwe: 'CWE-328: Use of Weak Hash', category: security }
+    pattern-either:
+      - pattern: $C.createHash("=~/^(md5|md4|sha1|sha-1|ripemd160)$/i", ...)
+      - pattern: createHash("=~/^(md5|md4|sha1|sha-1|ripemd160)$/i", ...)
+      - pattern: $C.createHmac("=~/^(md5|md4|sha1|sha-1)$/i", ...)
+      - pattern: createHmac("=~/^(md5|md4|sha1|sha-1)$/i", ...)
+
+  - id: agentproof.non-constant-time-secret-compare
+    languages: [javascript, typescript]
+    severity: ERROR
+    message: >-
+      `$A` and `$B` look like a MAC, signature, bearer token or other secret compared with an ordinary
+      equality operator, whose early exit leaks how many leading bytes matched. Use safeEqual from
+      src/guard/canonical.ts. (Digests of public content are not secrets and are not flagged.)
+    metadata: { cwe: 'CWE-208: Observable Timing Discrepancy', category: security }
+    patterns:
+      - pattern-either:
+          - patterns:
+              - pattern-either:
+                  - pattern: $A === $B
+                  - pattern: $A !== $B
+                  - pattern: $A == $B
+                  - pattern: $A != $B
+              - metavariable-regex: { metavariable: $A, regex: '(?i)^[\w.$\[\]''"]*(mac|hmac|signature|token|secret|apikey|api_key|password|passphrase|authorization)\]?$' }
+          - patterns:
+              - pattern-either:
+                  - pattern: $A === $B
+                  - pattern: $A !== $B
+                  - pattern: $A == $B
+                  - pattern: $A != $B
+              - metavariable-regex: { metavariable: $B, regex: '(?i)^[\w.$\[\]''"]*(mac|hmac|signature|token|secret|apikey|api_key|password|passphrase|authorization)\]?$' }
+      - pattern-not: typeof $X === $Y
+      - pattern-not: typeof $X !== $Y
+      - pattern-not: $X === undefined
+      - pattern-not: $X !== undefined
+      - pattern-not: $X === null
+      - pattern-not: $X !== null
+      - pattern-not: $X == null
+      - pattern-not: $X != null
+      - pattern-not: $X === "..."
+      - pattern-not: $X !== "..."
+      - pattern-not: $X === $N.length
+      - pattern-not: $X.length === $N
+      - pattern-not: $X === true
+      - pattern-not: $X === false
+      - pattern-not: $X !== true
+      - pattern-not: $X !== false
+
+  - id: agentproof.tls-verification-disabled
+    languages: [javascript, typescript]
+    severity: ERROR
+    message: >-
+      TLS certificate verification is disabled. Anyone on the path can then read and rewrite tool traffic,
+      evidence uploads and approval tokens.
+    metadata: { cwe: 'CWE-295: Improper Certificate Validation', category: security }
+    pattern-either:
+      - pattern: '{ ..., rejectUnauthorized: false, ... }'
+      - pattern: process.env.NODE_TLS_REJECT_UNAUTHORIZED = $V
+      - pattern: process.env["NODE_TLS_REJECT_UNAUTHORIZED"] = $V
+
+  - id: agentproof.regexp-from-unescaped-input
+    languages: [javascript, typescript]
+    severity: WARNING
+    message: >-
+      A RegExp is built from a value that is neither a literal, an UPPER_CASE constant nor passed through
+      escapeRe(). Metacharacters in mandate fields or tool output then change the pattern and can make it
+      super-linear (ReDoS). Escape the value, or check the result with `npm run security:redos`.
+    metadata: { cwe: 'CWE-1333: Inefficient Regular Expression Complexity', category: security }
+    patterns:
+      - pattern-either:
+          - pattern: new RegExp($X, ...)
+          - pattern: RegExp($X, ...)
+      - pattern-not: new RegExp("...", ...)
+      - pattern-not: RegExp("...", ...)
+      - pattern-not: new RegExp(/.../, ...)
+      - pattern-not: new RegExp(escapeRe(...), ...)
+      - pattern-not: new RegExp($RE.source, ...)
+      - metavariable-pattern:
+          metavariable: $X
+          patterns:
+            # Every interpolation is escapeRe(...) or an UPPER_CASE constant. Semgrep binds a template literal
+            # without its closing backtick, hence the optional one at the end.
+            - pattern-not-regex: '^`(?:[^`$\\]|\\[\s\S]|\$(?!\{)|\$\{(?:escapeRe\((?:[^()]|\([^()]*\))*\)|[A-Z][A-Z0-9_]*)\})*`?$'
+            - pattern-not-regex: '^[A-Z][A-Z0-9_]*$'
+
+  - id: agentproof.fail-open-catch
+    languages: [javascript, typescript]
+    severity: WARNING
+    message: >-
+      An exception path returns an allow decision. A guard that fails open lets any input that throws
+      (malformed JSON, oversized payloads, unexpected types) through; fail closed with BLOCK or a deny.
+    metadata: { cwe: 'CWE-636: Not Failing Securely', category: security }
+    pattern-either:
+      - pattern: |
+          try { ... } catch ($E) { ... return true; }
+      - pattern: |
+          try { ... } catch ($E) { ... return 'ALLOW'; }
+      - pattern: |
+          try { ... } catch ($E) { ... return { ..., allowed: true, ... }; }
+      - pattern: |
+          try { ... } catch ($E) { ... return { ..., decision: 'ALLOW', ... }; }
+      - pattern: |
+          try { ... } catch { ... return true; }
+      - pattern: |
+          try { ... } catch { ... return 'ALLOW'; }
+      - pattern: |
+          try { ... } catch { ... return { ..., allowed: true, ... }; }
+      - pattern: |
+          try { ... } catch { ... return { ..., decision: 'ALLOW', ... }; }
+
+  - id: agentproof.listen-all-interfaces
+    languages: [javascript, typescript]
+    severity: WARNING
+    message: >-
+      The server listens on every interface. AgentProof dashboards, repair UIs and guard endpoints bind to
+      127.0.0.1 unless an operator opts in explicitly.
+    metadata: { cwe: 'CWE-1327: Binding to an Unrestricted IP Address', category: security }
+    pattern-either:
+      - pattern: $SERVER.listen($PORT)
+      - pattern: $SERVER.listen($PORT, () => { ... })
+      - pattern: $SERVER.listen($PORT, function (...) { ... })
+      - pattern: $SERVER.listen($PORT, "=~/^(0\.0\.0\.0|::|)$/", ...)
+      - pattern: '$SERVER.listen({ ..., host: "=~/^(0\.0\.0\.0|::)$/", ... }, ...)'
+
+  - id: agentproof.python-shell-injection
+    languages: [python]
+    severity: ERROR
+    message: Command runs through a shell. Pass an argument list and leave shell=False.
+    metadata: { cwe: 'CWE-78: OS Command Injection', category: security }
+    pattern-either:
+      - pattern: subprocess.$F(..., shell=True, ...)
+      - pattern: os.system(...)
+      - pattern: os.popen(...)
+
+  - id: agentproof.python-unsafe-deserialization
+    languages: [python]
+    severity: ERROR
+    message: Deserializing with pickle/marshal/yaml.load executes code from the input. Use json or yaml.safe_load.
+    metadata: { cwe: 'CWE-502: Deserialization of Untrusted Data', category: security }
+    pattern-either:
+      - pattern: pickle.load(...)
+      - pattern: pickle.loads(...)
+      - pattern: marshal.loads(...)
+      - patterns:
+          - pattern: yaml.load(...)
+          - pattern-not: yaml.load(..., Loader=yaml.SafeLoader, ...)
+          - pattern-not: yaml.load(..., Loader=yaml.CSafeLoader, ...)
+
+  - id: agentproof.python-dynamic-code-execution
+    languages: [python]
+    severity: ERROR
+    message: Dynamic code execution. Parse data explicitly instead.
+    metadata: { cwe: 'CWE-95: Eval Injection', category: security }
+    pattern-either:
+      - pattern: eval(...)
+      - pattern: exec(...)
+
+  - id: agentproof.python-tls-verification-disabled
+    languages: [python]
+    severity: ERROR
+    message: TLS certificate verification is disabled.
+    metadata: { cwe: 'CWE-295: Improper Certificate Validation', category: security }
+    pattern-either:
+      - pattern: $HTTP.$M(..., verify=False, ...)
+      - pattern: ssl._create_unverified_context(...)

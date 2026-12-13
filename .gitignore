@@ -35,3 +35,6 @@ __pycache__/
 *.pyc
 *.pyo
 
+
+# Claude Code personal overrides (the shared project config is .claude/settings.json).
+.claude/settings.local.json

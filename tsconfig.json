@@ -12,5 +12,5 @@
     "skipLibCheck": true,
     "types": ["node"]
   },
-  "include": ["src/**/*.ts", "agents/**/*.ts", "test/**/*.ts", "benchmarks/**/*.ts", "demo/**/*.ts", "examples/**/*.ts"]
+  "include": ["src/**/*.ts", "agents/**/*.ts", "test/**/*.ts", "benchmarks/**/*.ts", "demo/**/*.ts", "examples/**/*.ts", "scripts/**/*.ts"]
 }

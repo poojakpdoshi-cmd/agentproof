@@ -10,6 +10,7 @@ import { readFileSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { verifyLedger } from '../guard/ledger.ts';
+import { safeEqual } from '../guard/canonical.ts';
 import { repair, verifyCertificate } from './engine.ts';
 import { PolicyStore } from './store.ts';
 import type { Environment } from './types.ts';
@@ -83,7 +84,8 @@ if (out) {
       if (url === '/api/state') return send(200, state());
       return send(404, { error: 'not found' });
     }
-    if (req.method !== 'POST' || req.headers['x-agentproof-token'] !== token || !String(req.headers['content-type']).startsWith('application/json')) return send(403, { error: 'forbidden' });
+    const presented = req.headers['x-agentproof-token'];
+    if (req.method !== 'POST' || typeof presented !== 'string' || !safeEqual(presented, token) || !String(req.headers['content-type']).startsWith('application/json')) return send(403, { error: 'forbidden' });
     let raw = '';
     for await (const chunk of req) { raw += chunk; if (raw.length > 4096) return send(413, { error: 'too large' }); }
     let body: { id?: string; version?: number; approver?: string };

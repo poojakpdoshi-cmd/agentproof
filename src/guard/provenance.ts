@@ -33,7 +33,9 @@ const PROHIBITION_CUE = /\b(?:do not|don'?t|never|avoid|forbid(?:den)?|prohibit(
 
 function splitClauses(text: string): { affirmative: string; prohibited: string } {
   // Split at sentence boundaries, newlines, conjunctions, or commas preceding a negation cue.
-  const clauses = text.split(/(?:[.;!]+(?=\s|$)|\n+|\b(?:but|except|however)\b|,\s*(?=(?:do not|don'?t|never|avoid|not|except|instead)\b))/i);
+  // `(?<![.;!])` starts a punctuation run only at its first character, which keeps the split linear
+  // on long runs such as "....." (ReDoS fix) and produces exactly the same clauses.
+  const clauses = text.split(/(?:(?<![.;!])[.;!]+(?=\s|$)|\n+|\b(?:but|except|however)\b|,\s*(?=(?:do not|don'?t|never|avoid|not|except|instead)\b))/i);
   const affirmative: string[] = [];
   const prohibited: string[] = [];
   for (const raw of clauses) {
@@ -233,8 +235,10 @@ export class TaintTracker {
       const secret = content.slice(f.start, f.end);
       // Store the credential value itself; for KEY=value forms, also the value part.
       for (const value of [secret, secret.split(/[:=]\s*["']?/).slice(1).join('=')]) {
-        // Trailing punctuation is usually prose around the secret, not part of it.
-        const trimmed = value.replace(/[)\]}>.,;:!?'"]+$/, '');
+        // Trailing punctuation is usually prose around the secret, not part of it. The lookbehind starts a
+        // match only at the first character of a punctuation run, which keeps this linear on long runs
+        // inside a key body (ReDoS fix) and strips exactly the same suffix.
+        const trimmed = value.replace(/(?<![)\]}>.,;:!?'"])[)\]}>.,;:!?'"]+$/, '');
         if (trimmed.length >= 8) this.#put(this.#exact, squash(trimmed), 'credential');
       }
     }

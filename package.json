@@ -82,7 +82,14 @@
     "test:security-modules": "node --test test/security-modules.test.ts",
     "test:sandbox:docker": "node --test test/integration/sandbox-docker.test.ts",
     "benchmark:security-modules": "node benchmarks/security-modules.ts",
-    "typecheck": "tsc -p ."
+    "typecheck": "tsc -p .",
+    "security:mcp": "node scripts/security/mcp-server.ts",
+    "security:redos": "node scripts/security/redos-audit.ts src",
+    "security:credentials": "node scripts/security/secret-scan.ts",
+    "security:semgrep": "uvx --from semgrep==1.189.0 semgrep scan --metrics off --error --config security/semgrep/agentproof-rules.yml src agents scripts python/src && uvx --from semgrep==1.189.0 semgrep --metrics off --test security/semgrep/",
+    "security:benchmark-diff": "node scripts/security/benchmark-diff.ts",
+    "security:deps": "npm audit --omit=dev --audit-level=high",
+    "security:all": "npm run security:credentials && npm run security:redos && npm run security:deps && npm run security:semgrep"
   },
   "devDependencies": {
     "@microsoft/agent-governance-sdk": "5.0.0",
