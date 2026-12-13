@@ -103,9 +103,13 @@ export class OrbitIndex {
         if (this.#patterns.some(p => p.label === label && p.period === period && p.enc.length === enc.length && p.enc.every((v, i) => v === enc[i]))) continue;
         const pat = { label, enc, period, reversed };
         this.#patterns.push(pat);
-        let node = this.#tries.get(period) ?? { next: new Map(), ends: [] };
+        let node: TrieNode = this.#tries.get(period) ?? { next: new Map(), ends: [] };
         this.#tries.set(period, node);
-        for (const d of enc) { let child = node.next.get(d); if (!child) { child = { next: new Map(), ends: [] }; node.next.set(d, child); } node = child; }
+        for (const d of enc) {
+          let child = node.next.get(d);
+          if (!child) { child = { next: new Map<number, TrieNode>(), ends: [] as Pattern[] }; node.next.set(d, child); }
+          node = child;
+        }
         node.ends.push(pat);
         added++;
       }
