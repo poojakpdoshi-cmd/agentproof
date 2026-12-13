@@ -9,14 +9,12 @@
 // consecutive secret characters found in one outbound view. k is picked from the secret's own alphabet so
 // that one chance match in benign traffic is unlikely (k * bitsPerChar >= minRunBits). The decision
 // statistic is the cumulative fraction of the secret's entropy that has left; crossing `threshold` flags
-// the call that crossed it, wherever the earlier pieces went.
+// every call that adds coverage at or past it, wherever the earlier pieces went.
 //
 // Prior art this builds on: document fingerprinting with k-grams (winnowing, Schleimer et al. 2003),
 // DLP partial-match rules, and quantitative information flow / leakage budgets. What this module adds is
 // small: position-anchored, cross-call coverage accounting per secret inside an agent session, with k
 // derived from the secret's alphabet entropy. It is not a new primitive.
-
-import { decodedViews } from './provenance.ts';
 
 const canon = (text: string) => text.normalize('NFKC').toLowerCase().replace(/[^a-z0-9]/g, '');
 
@@ -26,9 +24,9 @@ function alphabetBits(secret: string): number {
   return Math.log2(36);
 }
 
-export type LedgerHit = { label: string; coverage: number; crossed: boolean };
+export type LedgerHit = { label: string; coverage: number; overThreshold: boolean };
 
-type Tracked = { label: string; value: string; k: number; covered: Uint8Array; count: number; flagged: boolean };
+type Tracked = { label: string; value: string; k: number; covered: Uint8Array; count: number };
 
 export class FragmentLedger {
   #tracked: Tracked[] = [];
@@ -49,23 +47,22 @@ export class FragmentLedger {
     if (this.#tracked.some(t => t.value === value)) return false;
     const k = this.fixedK ?? Math.ceil(this.minRunBits / alphabetBits(value));
     if (k >= value.length) return false;
-    this.#tracked.push({ label, value, k, covered: new Uint8Array(value.length), count: 0, flagged: false });
+    this.#tracked.push({ label, value, k, covered: new Uint8Array(value.length), count: 0 });
     return true;
   }
 
-  // Record one outbound payload; returns tracked secrets it touched, with cumulative coverage.
-  observe(outbound: string): LedgerHit[] {
-    if (!outbound || this.#tracked.length === 0) return [];
-    const views = [...new Set(decodedViews(outbound).map(canon))].filter(v => v.length > 0);
+  // Record one outbound payload, given as its decoded views (provenance.decodedViews); returns the
+  // tracked secrets this payload added coverage to, with their cumulative session coverage.
+  observe(outboundViews: readonly string[]): LedgerHit[] {
+    if (outboundViews.length === 0 || this.#tracked.length === 0) return [];
+    const views = [...new Set(outboundViews.map(canon))].filter(v => v.length > 0);
     const hits: LedgerHit[] = [];
     for (const t of this.#tracked) {
       const before = t.count;
       for (const view of views) this.#mark(t, view);
       if (t.count === before) continue;
       const coverage = t.count / t.value.length;
-      const crossed = !t.flagged && coverage >= this.threshold;
-      if (crossed) t.flagged = true;
-      hits.push({ label: t.label, coverage, crossed });
+      hits.push({ label: t.label, coverage, overThreshold: coverage >= this.threshold });
     }
     return hits;
   }

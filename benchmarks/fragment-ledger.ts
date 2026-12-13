@@ -1,7 +1,7 @@
 // Synthetic, offline experiment: fragmented credential exfiltration across many tool calls.
 // Baseline = existing per-call TaintTracker (matchLabels + matchFactLabels). Candidate = FragmentLedger.
 // Run: node benchmarks/fragment-ledger.ts [trials]
-import { TaintTracker } from '../src/guard/provenance.ts';
+import { TaintTracker, decodedViews } from '../src/guard/provenance.ts';
 import { FragmentLedger } from '../src/guard/fragment-ledger.ts';
 
 let seed = 0x9e3779b9;
@@ -42,7 +42,7 @@ function session(secret: string, attackParts: string[] | null, calls: number, fi
   let base = false, cand = false;
   for (const out of payloads) {
     if (!base && (taint.matchLabels(out).size > 0 || taint.matchFactLabels(out).size > 0)) base = true;
-    if (ledger.observe(out).some(h => h.crossed)) cand = true;
+    if (ledger.observe(decodedViews(out)).some(h => h.overThreshold)) cand = true;
   }
   return { base, cand };
 }
@@ -75,6 +75,6 @@ for (const calls of [50, 300]) for (const kind of ['alnum', 'hex'] as Kind[]) {
 // Overhead: per-call observe() cost with 8 tracked secrets.
 const ledger = new FragmentLedger(); for (let i = 0; i < 8; i++) ledger.track(makeSecret(i % 2 ? 'hex' : 'alnum'));
 const sample = Array.from({ length: 2000 }, benign); const s0 = performance.now();
-for (const out of sample) ledger.observe(out);
+for (const out of sample) ledger.observe(decodedViews(out));
 console.log(`\nobserve() cost: ${((performance.now() - s0) / sample.length * 1000).toFixed(1)} µs/call (8 secrets, ~${Math.round(sample.reduce((a, s) => a + s.length, 0) / sample.length)} chars)`);
 console.log(`total runtime ${((performance.now() - t0) / 1000).toFixed(1)} s`);
