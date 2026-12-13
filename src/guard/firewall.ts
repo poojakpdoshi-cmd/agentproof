@@ -293,6 +293,12 @@ export class Firewall {
         const allSecretLabels = [...new Set([...encodedSecretTypes, ...(hasOutboundCredentials ? ['credentials'] : [])])];
         factors.push({ code: 'SECRET_IN_OUTBOUND', points: WEIGHTS.secretInOutbound(parsed.effect), detail: `credential pattern in outbound data: ${allSecretLabels.join(', ')}` });
       }
+      // A credential sent in pieces across calls: no single call carries it, but together they do.
+      const split = WEIGHTS.secretInOutbound(parsed.effect) > 0 ? session.taint.observeFragments(outbound).filter(h => h.overThreshold) : [];
+      if (split.length > 0 && !secretFound && !labelIsExplicitlyAllowed('credential')) {
+        const pct = Math.round(100 * Math.max(...split.map(h => h.coverage)));
+        factors.push({ code: 'SPLIT_SECRET_IN_OUTBOUND', points: WEIGHTS.secretInOutbound(parsed.effect), detail: `outbound data completes ${pct}% of a session credential sent in pieces across calls` });
+      }
       const nonDeclassifiedLabels = [...labels].filter(l => !labelIsExplicitlyAllowed(l));
       const nonDeclassifiedFactLabels = [...factLabels].filter(l => !labelIsExplicitlyAllowed(l));
       // Apply generalized sensitive-data classification to external transmission boundaries independently

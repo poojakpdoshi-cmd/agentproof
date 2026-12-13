@@ -3,6 +3,8 @@ import { normalize } from './injection.ts';
 import { normalizePattern, patternMatches } from './mandate.ts';
 import type { Mandate } from './mandate.ts';
 import type { ParsedAction } from './contracts.ts';
+import { FragmentLedger } from './fragment-ledger.ts';
+import type { LedgerHit } from './fragment-ledger.ts';
 
 // Context segments carry an origin label. Only the mandate, the user and the operator/system
 // are trusted sources of instructions; everything an agent reads from tools, web pages,
@@ -174,6 +176,8 @@ export class TaintTracker {
   #shingles = new Map<string, Set<string>>();
   #facts = new Map<string, Set<string>>();
   #labels = new Set<string>();
+  // Session-wide record of which parts of each credential have already left (split-leak detection).
+  #fragments = new FragmentLedger();
   static readonly LIMIT = 200_000;
 
   // Coarse label: protected content or a credential has entered this session's context.
@@ -240,6 +244,7 @@ export class TaintTracker {
         // inside a key body (ReDoS fix) and strips exactly the same suffix.
         const trimmed = value.replace(/(?<![)\]}>.,;:!?'"])[)\]}>.,;:!?'"]+$/, '');
         if (trimmed.length >= 8) this.#put(this.#exact, squash(trimmed), 'credential');
+        if (trimmed.length >= 16) this.#fragments.track(trimmed, 'credential');
       }
     }
     return found.length;
@@ -273,6 +278,12 @@ export class TaintTracker {
     const found = new Set<string>();
     for (const [label, count] of hitsByLabel) if (count >= 2) found.add(label);
     return found;
+  }
+
+  // Cumulative split-leak check: records this outbound text and returns credentials whose session-wide
+  // leaked share it added to. Call once per outbound decision.
+  observeFragments(outbound: string): LedgerHit[] {
+    return outbound ? this.#fragments.observe(decodedViews(outbound)) : [];
   }
 
   matches(outbound: string): boolean { return this.matchLabels(outbound).size > 0; }

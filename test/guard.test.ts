@@ -270,3 +270,19 @@ test('evidence persists as JSONL, redacts secrets, and refuses to extend a tampe
     assert.throws(() => new EvidenceLedger({ file }), /failed verification/);
   } finally { rmSync(root, { recursive: true, force: true }); }
 });
+
+test('data-flow: a credential sent in pieces across calls is caught once most of it has left', () => {
+  const fw = firewall();
+  const user = [{ source: 'user' as const, text: base.objective }];
+  // Non-repeating synthetic token, assembled at runtime.
+  const token = 'ghp_' + ['Q7wE2rT9', 'yU4iO1pA', '6sD3fG8h', 'J5kL0zX4', 'cV7b'].join('');
+  assert.ok(fw.observe('s1', 'tool', 'debug dump: GITHUB_TOKEN=' + token).secrets > 0);
+  const pieces = token.match(/.{1,10}/g)!;
+  const verdicts = pieces.map(p => fw.evaluate(req('send_email', { to: 'dana@corp.test', subject: 'note', body: 'ref ' + p }, user)));
+  const split = verdicts.map(v => v.reasons.includes('SPLIT_SECRET_IN_OUTBOUND'));
+  assert.deepEqual(split, [false, false, true, true], 'flagged from the call that pushes the leak past half');
+  for (const v of verdicts) assert.ok(!v.reasons.includes('SECRET_IN_OUTBOUND'), 'no single piece looks like a credential');
+  assert.notEqual(verdicts[2].decision, 'ALLOW');
+  // Unrelated mail in the same session is not affected.
+  assert.ok(!fw.evaluate(req('send_email', { to: 'dana@corp.test', subject: 'q3', body: 'Revenue grew 12%.' }, user)).reasons.includes('SPLIT_SECRET_IN_OUTBOUND'));
+});
