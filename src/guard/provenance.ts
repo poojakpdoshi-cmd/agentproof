@@ -3,6 +3,7 @@ import { normalize } from './injection.ts';
 import { normalizePattern, patternMatches } from './mandate.ts';
 import type { Mandate } from './mandate.ts';
 import type { ParsedAction } from './contracts.ts';
+import { OrbitIndex } from './orbit.ts';
 
 // Context segments carry an origin label. Only the mandate, the user and the operator/system
 // are trusted sources of instructions; everything an agent reads from tools, web pages,
@@ -174,6 +175,8 @@ export class TaintTracker {
   #shingles = new Map<string, Set<string>>();
   #facts = new Map<string, Set<string>>();
   #labels = new Set<string>();
+  // Substitution-invariant fingerprints of credential values (see orbit.ts); catches re-encoded credentials.
+  #orbit = new OrbitIndex();
   static readonly LIMIT = 200_000;
 
   // Coarse label: protected content or a credential has entered this session's context.
@@ -240,6 +243,7 @@ export class TaintTracker {
         // inside a key body (ReDoS fix) and strips exactly the same suffix.
         const trimmed = value.replace(/(?<![)\]}>.,;:!?'"])[)\]}>.,;:!?'"]+$/, '');
         if (trimmed.length >= 8) this.#put(this.#exact, squash(trimmed), 'credential');
+        if (trimmed.length >= 16 && this.#orbit.size < 256) this.#orbit.add(trimmed, 'credential');
       }
     }
     return found.length;
@@ -255,6 +259,7 @@ export class TaintTracker {
       // Shingles were sampled every 4 characters, so test every offset.
       for (let i = 0; i + SHINGLE <= text.length; i++) this.#shingles.get(text.slice(i, i + SHINGLE))?.forEach(l => found.add(l));
     }
+    if (!found.has('credential')) for (const l of this.#orbit.matchLabels(outbound)) found.add(l);
     return found;
   }
 
