@@ -1,7 +1,8 @@
 # M7: One leakage budget for call choice, PASS and release timing
 
-Status: one soundness theorem (U1), one exact optimality theorem (U2), one cost theorem for
-separate budgets with a structural lemma (U3, U5), one robustness theorem (U4), one counterexample
+Status: one soundness theorem (U1), one approximate optimality theorem (U2: optimal up to
+2^-a in completion and a + log2(R+1) bits), one asymptotic cost result for separate budgets with a
+structural lemma (U3, U5), one robustness theorem (U4), one counterexample
 (timeouts double-charged) and two refuted hypotheses. Exhaustive checks in
 `test/unified-meter.test.ts` (7 tests); benchmark `benchmarks/unified-m7.ts`, results in
 `m7-results-seed1337.md` and `-seed7.md` (seeds agree within 1.2 bits, except the wrong-model row, 9 bits). Code:
@@ -49,7 +50,7 @@ released prefix, Q(o^t) is no longer a fixed function of o^t and the sum bound f
 Remark: the ceiling rounding used in M4 and M6 is not needed; it only made those meters charge more.
 Checked: 30 random first-order models over 3 symbols, R = 5, all 243 attacker sequences each.
 
-**Theorem U2 (the true-law meter is optimal for a fixed observation map).** Let A be the set of
+**Theorem U2 (the true-law meter is approximately optimal for a fixed observation map).** Let A be the set of
 benign sessions some gateway lets finish without interruption, and suppose its worst-case leakage
 is at most L bits. Then for every a >= 0 the meter with Q = P and B = L + a finishes benign sessions
 with probability >= P(A) - 2^-a, with worst-case leakage <= L + a + log2(R+1).
@@ -59,22 +60,26 @@ P(o^R) >= 2^-B. Every finished benign output can be forced by the attacker (A2),
 Split A by whether P(o^R) >= 2^-(L+a): the heavy part has mass at most the meter's completion at
 B = L + a, and the light part has at most 2^L elements of mass < 2^-(L+a) each, total < 2^-a. []
 
-So no design with the same observation map does better than one budget over the joint law, up to
-2^-a in completion and a + log2(R+1) bits. A trained model Q != P pays the cross-entropy gap
+So U2 is an approximation, not exact optimality: no design with the same observation map beats one
+budget over the true joint law by more than 2^-a in completion and a + log2(R+1) bits, and it needs
+the true law P, which a deployed meter never has. A trained model Q != P pays the cross-entropy gap
 (mean charge = entropy + KL per round). Checked: completion sets match {P >= 2^-B} exactly in 20
 random cases; the 2^-a bound in 16 (L, a) pairs.
 
-**Lemma U5 (separate budgets are a restriction of one budget).** Separate meters with models Q_i
+**Lemma U5 (separate budgets are no better than one budget with a product model).** Separate meters with models Q_i
 on their own dimension and budgets B_i, halting together, finish only sessions that the unified
 meter with the product model prod Q_i and budget sum B_i also finishes, and have the same worst-case
 bound. (Each per-dimension constraint implies their sum.) Checked exhaustively on a 4-symbol case.
+This says only that separate budgets never beat that one budget; it does not say by how much.
 
-**Theorem U3 (what separate budgets cost).** Under a stationary ergodic benign process, a product
+**Theorem U3 (what separate budgets cost, asymptotically).** Under a stationary ergodic benign process, a product
 of per-dimension models has mean charge per round >= sum_i h(O_i), the sum of per-dimension entropy
 rates, while the joint law needs only h(O). The gap is the total-correlation rate (Watanabe's total
 correlation, per round), which is >= 0 and is 0 only when the dimensions are independent processes.
 By U2 and the asymptotic equipartition property, for any L between R h(O) and R sum_i h(O_i),
-benign completion tends to 1 for the joint meter and to 0 for separate budgets as R grows.
+benign completion tends to 1 for the joint meter and to 0 for separate budgets as R grows. This is
+a limit statement with the true law; at finite R and with trained models the gap is measured, not
+proved (section 4).
 
 Proof sketch. -1/R log2 prod_i Q_i(o_i^R) tends to sum_i (h(O_i) + D_i) with D_i >= 0 the KL rates
 (Shannon-McMillan-Breiman plus the cross-entropy identity); h(O) <= sum_i h(O_i) by subadditivity.
@@ -116,7 +121,9 @@ L needed for 95% of benign sessions to finish (bits/session, seed 1337; seed 7 w
 | one budget, hedged (wrong joint + product) | 513.9 | - | - |
 
 - A: one hedged budget needs 18% fewer leaked bits than separate budgets for the same benign
-  completion (0.93 bits per round saved). At L = 424, separate budgets finish 0% of benign sessions;
+  completion (0.93 bits per round saved). Of the 96-bit gap (seed 1337), pooling into one budget
+  accounts for about 7 bits (separate 520.0 vs one budget with the product model 512.9) and
+  modelling the dependence between call and latency for about 89 (512.9 vs 423.9). At L = 424, separate budgets finish 0% of benign sessions;
   the joint meter finishes 95%.
 - B: even with latency independent of the call, the timeout ties PASS to the timeout bucket; the
   joint model saves 0.1 bits per round (I(call; bucket), less than H(PASS) because the 40-tick slot
@@ -130,8 +137,8 @@ L needed for 95% of benign sessions to finish (bits/session, seed 1337; seed 7 w
 
 ## 5. Refuted and confirmed
 
-- H-sep refuted: separate budgets lose the total correlation (U3) plus a pooling margin, 18% in A
-  and 3% even in the independent control C.
+- H-sep refuted on these workloads: separate budgets lose the dependence (about 88-89 bits in A,
+  asymptotically the total correlation, U3) plus a pooling margin (about 7 bits in A, 13-15 in C).
 - H-strict refuted: no gain when dimensions are independent (C), and a large loss with a wrong
   joint model.
 - H-hedge confirmed in theory (U4, every sequence) and in all three workloads (within 1 bit).
@@ -151,7 +158,7 @@ availability that M4-M6 spent, at the same worst-case bound.
   separate budgets.
 - Possibly new in framing (not found in light search): the availability side of composition for
   metered agent gateways, namely that per-channel budgets are sound but give up exactly the total
-  correlation plus a pooling margin in benign completion; the exact optimality of one true-law
+  correlation plus a pooling margin in benign completion; the approximate optimality of one true-law
   budget for a fixed observation map (U2); the double charge of timeouts as PASS; and hedging as the
   fix for a wrong joint model.
 
