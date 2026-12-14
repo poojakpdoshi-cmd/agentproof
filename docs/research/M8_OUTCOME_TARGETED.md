@@ -1,7 +1,7 @@
 # M8: Charging only for forbidden outcomes
 
-Status: one soundness theorem (O1), two impossibility results (O2, O3), one composition rule
-(O4), one corollary on weak secrets. The M7 conjecture is refuted in both directions and replaced
+Status: one soundness theorem (O1), one counterexample (O2), one impossibility result (O3), one
+accounting rule (O4), one corollary on weak secrets. The M7 conjecture is refuted in both directions and replaced
 by a sharper statement. Exhaustive checks in `test/outcome-meter.test.ts` (5 tests); benchmark
 `benchmarks/outcome-m8.ts`, results in `M8_RESULTS_SEED1337.md` and `M8_RESULTS_SEED7.md`.
 Code: `src/guard/outcome-meter.ts` (standalone, not wired into the firewall).
@@ -26,6 +26,10 @@ Competing hypotheses before proving anything:
 
 ## 2. Model
 
+- Observer: the attacker outside the team sees exactly the released per-agent call symbol of
+  each lock-step round, and the halt. It does not see timing or order within a round (closed by
+  M5/M6), call arguments or results, internal agent-to-agent messages, or any channel outside the
+  gateway. Every result below is relative to this observer.
 - A lock-step team of agents; round t releases o_t = (o_t^j) one symbol per agent (M5 closed the
   ordering channel, M6/M7 the timing; here one observation per agent per round).
 - Protected secrets K_1..K_m, mutually independent and independent of Z, where Z is everything else
@@ -61,15 +65,17 @@ Halts caused by another secret's budget do not break this: they only choose t.
 Checked exhaustively: 30 random first-order models, alphabet 4, R = 4, all 256 attacker strategies,
 an untainted agent reading public history; per-length prefix counts never exceed 2^B.
 
-**Theorem O2 (benign relevance is not a safe basis).** Any meter whose charge for an observation is
-a function of how much it moves the benign posterior of g_k(K_k) can be broken completely: if no
-agent's benign behaviour depends on K_k, it charges 0 for everything, while a single compromised
-holder releases log2|A| bits of K_k per round.
+**Counterexample O2 (benign relevance alone is not a safe basis).** Narrow claim: a meter whose
+charge depends only on how much an observation moves the posterior of g_k(K_k) under the benign
+law fails against an insider who holds K_k. In the extreme case where no agent's benign behaviour
+depends on K_k it charges 0 for everything, while one compromised holder releases log2|A| bits of
+K_k per round. This does not cover statistical meters that also charge holders, or that assume an
+adversarial rather than benign law.
 
 Proof. Under the benign law P(o | K) = P(o), so every posterior shift is 0. A holder that encodes
 K_k in its symbols makes the output an injective function of K_k on R log2|A| bits. []
 
-This refutes H-stat and the "if" half of H-know: knowing exactly how the secret affects benign
+This refutes H-stat in that form and the "if" half of H-know: knowing exactly how the secret affects benign
 observations (here: not at all) is not sufficient, because the influence that matters is what the
 adversary can do, not what the honest system does. It is the agent-gateway form of a known gap
 between probabilistic dependence and information flow (noninterference is about all behaviours,
@@ -90,11 +96,12 @@ This refutes the "only if" half of H-know in the useful direction: the gateway d
 how the secret affects an observation (the influence function); one bit per agent and secret
 ("may be reached") is enough (O1), and nothing weaker is (O3).
 
-**Theorem O4 (outcome charges are copied, never split).** If an agent is reachable by two secrets,
-its full surprisal must be charged to both budgets. Splitting the charge (any weights summing to 1)
-lets an attacker that only wants K_1 release 1/w_1 times the bits B_1 allows.
+**Accounting rule O4 (outcome charges are copied, never split).** Not a new theorem: it follows from
+O1 applied to each secret separately. If an agent is reachable by two secrets, its full surprisal
+must be charged to both budgets. Splitting the charge (any weights summing to 1) lets an attacker
+that only wants K_1 release 1/w_1 times the bits B_1 allows.
 
-Proof. The attacker for K_1 ignores K_2; O1's count for K_1 uses the K_1 charges only. Example
+Why. The attacker for K_1 ignores K_2; O1's count for K_1 uses the K_1 charges only. Example
 (checked): one agent, 2 bits per symbol, B = 4, half charges: 256 prefixes of length 4 instead of
 16. []
 
@@ -134,7 +141,7 @@ Sound bound: 108 bits per key. Insider: a0 and a1 encode K1. Side channel: a0 pa
 
 ## 5. Refuted and confirmed
 
-- H-stat refuted (O2).
+- H-stat refuted against an insider holding the secret (O2).
 - H-know refuted as stated: knowing the benign influence is not sufficient (O2); knowing the
   influence function is not necessary (O1). Its collapse clause survives as O3.
 - H-reach confirmed: a sound binary reach map is sufficient (O1) and necessary (O3).
@@ -158,7 +165,7 @@ back to the full M7 meter.
   FIDES from Microsoft Research 2025; recalled, not verified here). They block flows; they do not
   meter bits.
 - Possibly new in framing (not found in light search): combining a binary reach map with a
-  per-secret surprisal budget for agent teams, the explicit refutation of benign-statistics
+  per-secret surprisal budget for agent teams, the explicit counterexample to benign-statistics
   outcome metering (O2), the copy-not-split rule across outcomes (O4) contrasted with M7's merge
   rule for channels, and the weak-outcome corollary as a design rule. The mathematics is known.
 
