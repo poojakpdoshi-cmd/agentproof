@@ -100,7 +100,7 @@ Findings:
   not drop (the skipped requests almost never matched).
 - H-skip is only half confirmed: completion moves by +0.7 to +1.6 points on the holder pair and not
   at all on the a1 pair, which is within run-to-run noise (about 1.4 points at 1000 sessions; designs
-  are not paired on the same random draws). The reason is scale: slot bits are 3-4% of a session's
+  are not paired on the same random draws). The reason is scale: slot bits are under 5% of a session's
   charge (86-98 bits); calls and reach entry use the rest. Declines were the biggest waste inside the
   request channel, not a big part of the budget.
 - The slot model should be learned for the policy actually used: running the M14 policy with M13's
