@@ -74,6 +74,8 @@ export interface ConfinementOptions {
   /** Builds a fresh extractor (fresh context, fresh randomness) for every call (C2). */
   newExtractor: () => Extractor;
   deadlineMs: number;
+  /** Optional narrower alphabet (M12 D3): a schema value outside it becomes REJECT (still C1). */
+  allowedValue?: (value: number) => boolean;
   /** Unsound, experiments only: reuse one extractor instance across calls (breaks C2, X2). */
   reuseInstance?: boolean;
   /** Unsound, experiments only: pass the free-text note to the reader uncharged (breaks C1, X3). */
@@ -117,7 +119,8 @@ export class ConfinedExtractor {
     }
     const late = (out.elapsedMs ?? 0) > this.opts.deadlineMs;
     if (late && this.opts.deliverWhenReady !== true) return reject;
-    const v = out.fields ? encodeValue(this.schema, out.fields) : null;
+    let v = out.fields ? encodeValue(this.schema, out.fields) : null;
+    if (v !== null && this.opts.allowedValue !== undefined && !this.opts.allowedValue(v)) v = null;
     const d: Delivery = { value: v ?? this.reject, delay: late ? 1 : 0 };
     if (this.opts.passThroughNote === true && out.note !== undefined) d.note = out.note;
     return d;
@@ -142,6 +145,11 @@ export interface TextFlowOptions extends FlowGatewayOptions {
   /** Resources whose writes carry free text and pass through the extractor. */
   textResources: readonly ResourceId[];
   extractor: ConfinedExtractor;
+  /**
+   * M12 D3: pick the extractor (same schema, possibly a narrower alphabet) per write from public
+   * gateway state, for example whether the pair is metered. Must depend only on what W1 counts.
+   */
+  selectExtractor?: (writer: AgentId, resource: ResourceId, gateway: FlowGateway) => ConfinedExtractor;
 }
 
 /**
@@ -174,7 +182,8 @@ export class TextFlowGateway {
       const { text, ...rest } = o;
       if (o.op === 'write' && this.opts.textResources.includes(o.resource)) {
         // Text writes always go through the extractor; a typed value supplied by the writer is ignored.
-        const d = this.opts.extractor.extract(text ?? '', this.released);
+        const ex = this.opts.selectExtractor?.(o.agent, o.resource, this.inner) ?? this.opts.extractor;
+        const d = ex.extract(text ?? '', this.released);
         flowOps.push({ ...rest, value: d.value });
         const td: TextDelivery = { from: o.agent, resource: o.resource, visibleAfter: this.round + d.delay, value: d.value };
         if (d.note !== undefined) td.note = d.note;
