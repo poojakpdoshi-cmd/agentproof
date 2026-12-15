@@ -39,6 +39,14 @@ export interface Request {
   writer: AgentId;
   template: string;
   filedRound: number;
+  /** M14: optional confidence label the reader attaches (a function of the reader's view only). */
+  label?: string;
+}
+
+export interface SlotRates {
+  pSilent: number;
+  pDecline: number;
+  pReject: number;
 }
 
 export interface RequestBrokerOptions {
@@ -57,6 +65,9 @@ export interface RequestBrokerOptions {
   pReject: number;
   /** Benign probability of rendering i of template id, given an answer; default uniform. */
   slotProb?: (template: string, index: number) => number;
+  /** M14: non-answer rates for a request, by template and the reader's label; falls back to the
+   * fixed rates above. Must be fixed from secret-independent data or released history (P1). */
+  ratesFor?: (template: string, label: string | undefined) => SlotRates | undefined;
   /** Unsound, experiments only (Q1): silence in an open slot is charged nothing. */
   freeSilence?: boolean;
   /** Unsound, experiments only (Q2): any agent may file a request for any reader's pair. */
@@ -100,12 +111,12 @@ export class RequestBroker {
   }
 
   /** Files a request. Refused unless the requester is the reader (Q-a) and the template is in the book. */
-  request(requester: AgentId, reader: AgentId, writer: AgentId, template: string): boolean {
+  request(requester: AgentId, reader: AgentId, writer: AgentId, template: string, label?: string): boolean {
     if (requester !== reader && this.opts.proxyRequests !== true) return false;
     if (!this.offset.has(template)) return false;
     const k = `${writer}|${reader}`;
     const q = this.queues.get(k) ?? [];
-    q.push({ reader, writer, template, filedRound: this.round });
+    q.push({ reader, writer, template, filedRound: this.round, ...(label === undefined ? {} : { label }) });
     this.queues.set(k, q);
     return true;
   }
@@ -161,10 +172,12 @@ export class RequestBroker {
     const reqs = this.open.get(`${writer}|${reader}`);
     if (reqs === undefined) return v === null ? 1 : 0;
     const o = this.opts;
-    if (v === null) return o.freeSilence === true ? 1 : o.pSilent;
-    if (v === 0) return o.pDecline;
-    if (v === this.reject) return o.pReject;
-    const pAnswer = 1 - o.pSilent - o.pDecline - o.pReject;
+    const first = reqs[0] as Request;
+    const rt = o.ratesFor?.(first.template, first.label) ?? o;
+    if (v === null) return o.freeSilence === true ? 1 : rt.pSilent;
+    if (v === 0) return rt.pDecline;
+    if (v === this.reject) return rt.pReject;
+    const pAnswer = 1 - rt.pSilent - rt.pDecline - rt.pReject;
     for (const r of reqs) {
       const off = this.offset.get(r.template) as number;
       const n = this.size.get(r.template) as number;
