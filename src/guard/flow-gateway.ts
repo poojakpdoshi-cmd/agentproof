@@ -71,6 +71,26 @@ interface SecretState {
   spent: number;
 }
 
+/**
+ * M15: where a secret's charge went. entry = reach entry (M9 prefix code), calls = released symbols
+ * of reached agents, metered = per-resource typed writes and silences (W1). Accounting only: the
+ * charge and every decision are unchanged.
+ */
+export interface ChargeParts {
+  entry: number;
+  calls: number;
+  metered: Map<ResourceId, number>;
+  /** Count of first exposed reads (charged -log2 pNever) and of entries into reach. */
+  armed: number;
+  entered: number;
+}
+const emptyParts = (): ChargeParts => ({ entry: 0, calls: 0, metered: new Map(), armed: 0, entered: 0 });
+const addParts = (a: ChargeParts, b: ChargeParts): ChargeParts => {
+  const metered = new Map(a.metered);
+  for (const [k, v] of b.metered) metered.set(k, (metered.get(k) ?? 0) + v);
+  return { entry: a.entry + b.entry, calls: a.calls + b.calls, metered, armed: a.armed + b.armed, entered: a.entered + b.entered };
+};
+
 const canAffect = (r: FlowResource, a: AgentId): boolean => r.writers.includes(a) || (r.readsMutate === true && r.readers.includes(a));
 const canObserve = (r: FlowResource, a: AgentId): boolean => r.readers.includes(a) || (r.readsMutate === true && r.writers.includes(a));
 const INDEX = '\u0000index';
@@ -86,6 +106,8 @@ export class FlowGateway {
   private readonly opts: FlowGatewayOptions;
   private readonly pNever: number;
   private readonly pEnter: number;
+  private readonly parts = new Map<SecretId, ChargeParts>();
+  private readonly lastRound = new Map<SecretId, ChargeParts>();
 
   constructor(opts: FlowGatewayOptions) {
     this.opts = opts;
@@ -120,6 +142,11 @@ export class FlowGateway {
 
   reachOf(secret: SecretId): ReadonlySet<AgentId> {
     return this.state.get(secret)?.reached ?? new Set();
+  }
+
+  /** M15: committed charge by part, plus the parts of the last offered round (the halting one if halted). */
+  chargeParts(secret: SecretId): { total: ChargeParts; lastRound: ChargeParts } {
+    return { total: this.parts.get(secret) ?? emptyParts(), lastRound: this.lastRound.get(secret) ?? emptyParts() };
   }
 
   private grow(st: SecretState, agent: AgentId): void {
@@ -169,6 +196,8 @@ export class FlowGateway {
     for (const s of this.opts.secrets) {
       const cur = this.state.get(s.id) as SecretState;
       const st: SecretState = { reached: new Set(cur.reached), armed: new Set(cur.armed), marked: new Set(cur.marked), spent: cur.spent };
+      const part = emptyParts();
+      const before = st.spent;
       // 1. Entry into reach, priced as in M9 (G1), with marks per record and on the index.
       for (const o of ops) {
         const r = this.resources.get(o.resource) as FlowResource;
@@ -181,11 +210,14 @@ export class FlowGateway {
         if (cur.marked.has(k)) {
           st.spent += wasArmed ? -Math.log2(this.pEnter / this.pNever) : -Math.log2(this.pEnter);
           this.grow(st, o.agent);
+          part.entered += 1;
         } else if (!wasArmed) {
           st.spent += -Math.log2(this.pNever);
           st.armed.add(o.agent);
+          part.armed += 1;
         }
       }
+      part.entry = st.spent - before;
       // 2. Metered writes (W1): charge every reached metered pair each round, silence included.
       for (const a of cur.reached) {
         for (const r of this.resources.values()) {
@@ -197,26 +229,32 @@ export class FlowGateway {
           }
           const wm = this.opts.writeModel as WriteModel;
           const value = writes.length === 1 ? (writes[0]?.value as number) : null;
+          const pre = st.spent;
           if (this.opts.meterSilence === false) {
             if (value !== null) st.spent += -Math.log2(wm(a, r.id, value, this.history) / (1 - wm(a, r.id, null, this.history)));
           } else {
             const q = wm(a, r.id, value, this.history);
             st.spent += q > 0 ? -Math.log2(q) : Number.POSITIVE_INFINITY;
           }
+          part.metered.set(r.id, (part.metered.get(r.id) ?? 0) + st.spent - pre);
         }
       }
       // 3. Released symbols of reached agents, as in M7/M8.
+      const preCalls = st.spent;
       for (const a of this.opts.agents) {
         if (!st.reached.has(a)) continue;
         const q = this.opts.model(a, round[a] as number, this.history);
         st.spent += q > 0 ? -Math.log2(q) : Number.POSITIVE_INFINITY;
       }
+      part.calls = st.spent - preCalls;
+      this.lastRound.set(s.id, part);
       if (!(st.spent <= (this.budget.get(s.id) as number))) {
         this.halted = true;
         return { ...this.haltedRound(), refusedBy: s.id };
       }
       next.set(s.id, st);
     }
+    for (const s of this.opts.secrets) this.parts.set(s.id, addParts(this.parts.get(s.id) ?? emptyParts(), this.lastRound.get(s.id) as ChargeParts));
     // 4. Marks from unmetered writes by agents that were reached during this round.
     for (const [id, st] of next) {
       const cur = this.state.get(id) as SecretState;
