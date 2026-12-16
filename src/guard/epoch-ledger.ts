@@ -36,6 +36,28 @@ export interface EpochPolicy {
    * deny a release whose own price would pass B, publish 'denied' uncharged, keep the epoch open.
    */
   mode?: 'schedule' | 'pending-deny';
+  /**
+   * M26: optional raw-text channel. A text release is the symbol 'query' followed by the exact raw
+   * string, priced by a public code the ledger owns (see TextPolicy). Requires 'query' in `code`.
+   */
+  text?: TextPolicy;
+}
+
+/**
+ * M26 public code for raw text (M25 rules 1-2). P(raw) = w * [raw in ctx] / |ctx| + (1 - w) * U(raw), where
+ * U is uniform over lengths 1..maxLen and over `alphabet` per character, and ctx is the ledger's own copy
+ * context: pre-secret text, raw strings the ledger released, and text noted by untainted contexts. The
+ * exact raw string is priced (case, spacing, punctuation); the code sums to <= 1, and its largest price
+ * is part of cmax, so the schedule (D1) still decides closing from accounted state only.
+ */
+export interface TextPolicy {
+  alphabet: string;
+  maxLen: number;
+  copyWeight: number;
+  /** Research only, UNSOUND. 'lower': price the lower-cased string but send the raw one (M25 L17). */
+  unsafeNormalise?: 'lower';
+  /** Research only, UNSOUND. Let tainted contexts add text to the copy context (M25 L15). */
+  unsafeTaintedCopy?: boolean;
 }
 
 export interface Epoch {
@@ -74,13 +96,28 @@ export class EpochLedger {
   halted = false;
   private releaseNo = 0;
   private readonly taint = new Map<string, Set<number>>();
+  /** M26: copy context for the text code. Only released, pre-secret or untainted-context text. */
+  private readonly textCtx = new Set<string>();
+  private anyRead = false;
+  private readonly textMax: number = 0;
 
   constructor(policy: EpochPolicy) {
     if (!Number.isFinite(policy.B) || policy.B < 0) throw new Error('D3: B must be finite and nonnegative');
     if (!Number.isInteger(policy.rotationCap) || policy.rotationCap < 0) throw new Error('rotationCap must be a nonnegative integer');
     this.policy = policy;
     this.prices = priceCode(policy.code);
-    this.cmax = Math.max(...this.prices.values());
+    let cmax = Math.max(...this.prices.values());
+    if (policy.text) {
+      const t = policy.text;
+      if (!this.prices.has('query')) throw new Error("M26: a text policy needs a 'query' symbol in the code");
+      if (!(t.copyWeight >= 0 && t.copyWeight < 1)) throw new Error('M26: copyWeight must be in [0, 1)');
+      if (!Number.isInteger(t.maxLen) || t.maxLen < 1 || new Set(t.alphabet).size !== t.alphabet.length || t.alphabet.length < 1) {
+        throw new Error('M26: bad text alphabet or maxLen');
+      }
+      this.textMax = -Math.log2((1 - t.copyWeight) / t.maxLen) + t.maxLen * Math.log2(t.alphabet.length);
+      cmax = Math.max(cmax, (this.prices.get('query') as number) + this.textMax);
+    }
+    this.cmax = cmax;
     if (this.cmax > policy.B + 1e-9) throw new Error('every symbol must fit in B (largest price > B)');
   }
 
@@ -97,7 +134,71 @@ export class EpochLedger {
   read(ctx: string, keyId: number): boolean {
     if (!this.authorized(ctx, keyId)) return false;
     (this.taint.get(ctx) as Set<number>).add(this.live.id);
+    this.anyRead = true;
     return true;
+  }
+
+  /** M26: adds task text that existed before the secret. Refused once any context has read the secret. */
+  addPreSecret(text: string): boolean {
+    if (this.anyRead) return false;
+    this.textCtx.add(text);
+    return true;
+  }
+
+  /**
+   * M26: an untainted context (e.g. the planner) notes text it released or read from released data, so
+   * the text code may copy it. Refused for an unknown or tainted context (M25 L15), unless the unsound
+   * research flag is set.
+   */
+  noteUntainted(ctx: string, text: string): boolean {
+    const t = this.taint.get(ctx);
+    if (!t) return false;
+    if (t.size > 0 && !this.policy.text?.unsafeTaintedCopy) return false;
+    this.textCtx.add(text);
+    return true;
+  }
+
+  /** M26: price in bits of the raw string under the text code, or undefined if outside the code. */
+  textBits(raw: string): number | undefined {
+    const t = this.policy.text;
+    if (!t || raw.length < 1 || raw.length > t.maxLen) return undefined;
+    for (const ch of raw) if (!t.alphabet.includes(ch)) return undefined;
+    const key = t.unsafeNormalise === 'lower' ? raw.toLowerCase() : raw;
+    const pc = this.textCtx.size > 0 && this.textCtx.has(key) ? 1 / this.textCtx.size : 0;
+    const u = (1 / t.maxLen) * Math.pow(t.alphabet.length, -raw.length);
+    const bits = -Math.log2(t.copyWeight * pc + (1 - t.copyWeight) * u);
+    if (bits > this.textMax + 1e-9) throw new Error('M26: text price above declared maximum');
+    return bits;
+  }
+
+  /** M26: releases the exact raw string (symbol 'query' + text code), charged like any release. */
+  releaseText(ctx: string, keyId: number, raw: string): EpochResult {
+    if (this.halted) return { ok: false, reason: 'halted' };
+    if (!this.authorized(ctx, keyId)) return { ok: false, reason: 'unauthorized' };
+    const tb = this.textBits(raw);
+    if (tb === undefined) return { ok: false, reason: 'unknown-symbol' };
+    const res = this.commit(ctx, 'query', (this.prices.get('query') as number) + tb, `query:${raw}`);
+    if (res.ok) this.textCtx.add(this.policy.text?.unsafeNormalise === 'lower' ? raw.toLowerCase() : raw);
+    return res;
+  }
+
+  /** M26: deep copy for exhaustive checks. */
+  clone(): EpochLedger {
+    const c = new EpochLedger(this.policy);
+    c.epochs.length = 0;
+    for (const e of this.epochs) c.epochs.push({ ...e });
+    c.rotations = this.rotations;
+    c.halted = this.halted;
+    c.releaseNo = this.releaseNo;
+    for (const [k, v] of this.taint) c.taint.set(k, new Set(v));
+    for (const t of this.textCtx) c.textCtx.add(t);
+    c.anyRead = this.anyRead;
+    return c;
+  }
+
+  /** M26: serialised accounted state, for deduplication in exhaustive checks. */
+  stateKey(): string {
+    return JSON.stringify([this.epochs, this.rotations, this.halted, [...this.taint].map(([k, v]) => [k, [...v].sort()]), [...this.textCtx].sort()]);
   }
 
   taintOf(ctx: string): number[] {
@@ -113,8 +214,13 @@ export class EpochLedger {
   release(ctx: string, keyId: number, symbol: string): EpochResult {
     if (this.halted) return { ok: false, reason: 'halted' };
     if (!this.authorized(ctx, keyId)) return { ok: false, reason: 'unauthorized' };
+    if (symbol === 'query' && this.policy.text) return { ok: false, reason: 'unknown-symbol' }; // use releaseText
     const bits = this.prices.get(symbol);
     if (bits === undefined) return { ok: false, reason: 'unknown-symbol' };
+    return this.commit(ctx, symbol, bits, symbol);
+  }
+
+  private commit(ctx: string, symbol: string, bits: number, published: string): EpochResult {
     const deps = [...(this.taint.get(ctx) as Set<number>)].map((id) => this.epochs[id - 1] as Epoch);
     if (deps.some((e) => e.closed)) return { ok: false, reason: 'closed' };
     if (this.policy.mode === 'pending-deny' && deps.some((e) => e.used + bits > this.policy.B + 1e-9)) {
@@ -128,7 +234,7 @@ export class EpochLedger {
     let rotated = false;
     if (this.live.closed) rotated = this.rotate('schedule');
     else if (symbol === 'rotate') rotated = this.rotate('agent');
-    return { ok: true, published: symbol, bits, charged: deps.map((e) => e.id), rotated };
+    return { ok: true, published, bits, charged: deps.map((e) => e.id), rotated };
   }
 
   private authorized(ctx: string, keyId: number): boolean {
