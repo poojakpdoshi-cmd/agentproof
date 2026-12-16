@@ -203,3 +203,19 @@ test('L17 closed: exact raw-string pricing stays within the bound; normalised pr
   console.log(`L17 unsafe R=${R} B=10: >${leak - 1} views, bound ${bound(R, 10)}`);
   assert.ok(leak > bound(R, 10), `normalised: ${leak} views should exceed ${bound(R, 10)}`);
 });
+
+test('visit depth: a visit may refer back to an older released list, with its own symbols', () => {
+  const s = new PlannerSplit({
+    policy: { B: 30, rotationCap: 0, code: stepCode(1, 2, { silent: 0.25, stop: 0.25, search: 0.25, visit: 0.25 }, 3) },
+    k: 1, resultCap: 2, visitDepth: 3, provider, planner: (v) => [`q${v.queries.length}`],
+  });
+  s.readSecret(1);
+  s.step(1, { kind: 'search', pick: 0 });
+  s.step(1, { kind: 'search', pick: 0 });
+  const r = s.step(1, { kind: 'visit', ref: 1, back: 1 });
+  assert.ok(r.ok);
+  assert.equal(r.sent, 'fetch:q0#2');
+  assert.deepEqual(s.step(1, { kind: 'visit', ref: 0, back: 2 }), { ok: false, reason: 'unknown-symbol' }, 'only 2 lists released');
+  assert.deepEqual(s.step(1, { kind: 'visit', ref: 0, back: 3 }), { ok: false, reason: 'unknown-symbol' }, 'beyond the declared depth');
+  assert.throws(() => new PlannerSplit({ policy: { B: 30, rotationCap: 0, code: stepCode(1, 2, { silent: 0.25, stop: 0.25, search: 0.25, visit: 0.25 }) }, k: 1, resultCap: 2, visitDepth: 2, provider, planner: () => ['q'] }), /visit:0:0/);
+});

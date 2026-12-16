@@ -46,7 +46,7 @@ export type Planner = (view: PlannerView) => string[];
 
 export type Signal =
   | { kind: 'search'; pick: number }
-  | { kind: 'visit'; ref: number }
+  | { kind: 'visit'; ref: number; back?: number }
   | { kind: 'stop' }
   | { kind: 'silent' }
   | { kind: 'query'; raw: string };
@@ -57,6 +57,11 @@ export interface SplitOptions {
   k: number;
   /** Hard cap on released results per search (M20). Visits refer to these slots. */
   resultCap: number;
+  /**
+   * How many released result lists a visit may refer back to (default 1: the latest only). With depth
+   * H > 1 the code needs symbols 'visit:h:j' (h = 0 latest .. H-1), see stepCode.
+   */
+  visitDepth?: number;
   provider: SearchProvider;
   planner: Planner;
   /** Task text that existed before the secret (untainted, M22). */
@@ -72,11 +77,19 @@ export type StepResult = EpochResult & { sent?: string };
 const AGENT = 'agent';
 const PLANNER = 'planner';
 
-/** Builds the declared step code: silent, stop, k search picks, resultCap visit refs, optional query. */
-export function stepCode(k: number, resultCap: number, p: { silent: number; stop: number; search: number; visit: number; query?: number }): Record<string, number> {
+/**
+ * Builds the declared step code: silent, stop, k search picks, visit refs, optional query. With
+ * visitDepth H > 1, half the visit mass goes to the latest list and half is shared by lists 1..H-1 back.
+ */
+export function stepCode(k: number, resultCap: number, p: { silent: number; stop: number; search: number; visit: number; query?: number }, visitDepth = 1): Record<string, number> {
   const code: Record<string, number> = { silent: p.silent, stop: p.stop };
   for (let i = 0; i < k; i += 1) code[`search:${i}`] = p.search / k;
-  for (let j = 0; j < resultCap; j += 1) code[`visit:${j}`] = p.visit / resultCap;
+  if (visitDepth > 1) {
+    for (let h = 0; h < visitDepth; h += 1) {
+      const ph = h === 0 ? 0.5 : 0.5 / (visitDepth - 1);
+      for (let j = 0; j < resultCap; j += 1) code[`visit:${h}:${j}`] = (p.visit * ph) / resultCap;
+    }
+  } else for (let j = 0; j < resultCap; j += 1) code[`visit:${j}`] = p.visit / resultCap;
   if (p.query !== undefined) code.query = p.query;
   return code;
 }
@@ -96,7 +109,14 @@ export class PlannerSplit {
     if (!Number.isInteger(opts.k) || opts.k < 1 || !Number.isInteger(opts.resultCap) || opts.resultCap < 1) throw new Error('k and resultCap must be positive integers');
     const code = opts.policy.code;
     for (let i = 0; i < opts.k; i += 1) if (!(`search:${i}` in code)) throw new Error(`code lacks search:${i}`);
-    for (let j = 0; j < opts.resultCap; j += 1) if (!(`visit:${j}` in code)) throw new Error(`code lacks visit:${j}`);
+    const depth = opts.visitDepth ?? 1;
+    if (!Number.isInteger(depth) || depth < 1) throw new Error('visitDepth must be a positive integer');
+    for (let h = 0; h < depth; h += 1) {
+      for (let j = 0; j < opts.resultCap; j += 1) {
+        const sym = depth > 1 ? `visit:${h}:${j}` : `visit:${j}`;
+        if (!(sym in code)) throw new Error(`code lacks ${sym}`);
+      }
+    }
     if (!('stop' in code)) throw new Error('code lacks stop');
     this.opts = opts;
     this.provider = opts.provider;
@@ -161,11 +181,14 @@ export class PlannerSplit {
         return res.ok ? { ...res, sent: q } : res;
       }
       case 'visit': {
-        const latest = this.results[this.results.length - 1] ?? [];
-        if (!Number.isInteger(sig.ref) || sig.ref < 0 || sig.ref >= latest.length) return { ok: false, reason: 'unknown-symbol' };
-        res = this.ledger.release(AGENT, keyId, `visit:${sig.ref}`);
+        const depth = this.opts.visitDepth ?? 1;
+        const back = sig.back ?? 0;
+        if (!Number.isInteger(back) || back < 0 || back >= depth) return { ok: false, reason: 'unknown-symbol' };
+        const list = this.results[this.results.length - 1 - back] ?? [];
+        if (!Number.isInteger(sig.ref) || sig.ref < 0 || sig.ref >= list.length) return { ok: false, reason: 'unknown-symbol' };
+        res = this.ledger.release(AGENT, keyId, depth > 1 ? `visit:${back}:${sig.ref}` : `visit:${sig.ref}`);
         if (res.ok) {
-          const id = latest[sig.ref] as string;
+          const id = list[sig.ref] as string;
           const doc = this.provider.fetch(id);
           this.visited.push(doc);
           this.ledger.noteUntainted(PLANNER, doc);

@@ -72,3 +72,44 @@ Typecheck not run (no local TypeScript install).
 
 Test the split on real traces: replay BrowseComp-Plus tasks with a planner model and a tainted picker,
 including a third model (gpt-oss-120b), and measure completion with 1-of-4 picks against free search.
+
+## 6. Part 2 slice: real-trace replay (BrowseComp-Plus, Qwen3.5)
+
+Offline replay of the same 69 Qwen3.5-35B-A3B tasks as M23-M25 (first ~25 MB of the trace file, re-fetched
+because the earlier copy did not outlive its session; data stays outside the repo and project files)
+through the actual `PlannerSplit` and `EpochLedger`. Script: `scripts/research/m26-replay.ts`.
+There is no secret in BrowseComp, so the planner stands in for an untainted planner that writes the real
+queries (candidate 0 = the recorded query, k - 1 fillers; the agent picks 0). The provider replays each
+recorded result list (provider order, cap 4). Step code: public, leave-one-task-out search / visit / stop
+rates (Laplace), silent 1/64, picks uniform over k, visits by reference (half the visit mass on the latest
+list, half shared by older lists back to depth H). B = 103.05, one epoch, no rotation.
+
+Check: with the code M25 used (visits to any released result), the replay reproduces M25's numbers
+exactly: median 18 / 66 / 115 bits and 100% / 84.1% / 47.8% under B for k = 1 / 4 / 16.
+
+The split itself, with its fixed code and the M22 schedule:
+
+| k (picks) | depth H | accepted (task completes) | refused by budget schedule | stopped by a visit the split cannot name | median charge, accepted |
+|---|---|---|---|---|---|
+| 1 | 16 | 88.4% | 0 | 8 | 21 |
+| 4 | 16 | **66.7%** | 16 | 7 | 53 |
+| 16 | 16 | 39.1% | 39 | 3 | 49 |
+| 1 | 64 | 92.8% | 0 | 5 | 24 |
+| 4 | 64 | 65.2% | 19 | 5 | 55 |
+
+Visit references: 60% of visits are not to the latest result list (47 of 117 are; 25 one list back,
+then a long tail to 34 back). Latest-list-only references (part 1's default) stop 43 of 69 tasks, so
+`visitDepth` was added. Five tasks open a document that never appeared in any released top-4 list; the
+split correctly refuses those (the hard cap of M20 binds).
+
+What costs the gap from M25's 84% to 67% at k = 4: (1) the fixed public code must price old-list references
+for every visit (~3 bits more than a reference into exactly the released set); (2) the M22 schedule closes
+an epoch once the remaining budget is below the largest symbol price, so a task stops a few bits before B;
+(3) 7 tasks need references the split cannot name. Among tasks the split can name, 46 of 62 (74%) fit.
+
+Limits: one model, 69 tasks, no secret in the tasks; filler candidates mean the 1-of-k price is only the
+uniform pick cost, not a test of whether a real planner's 4 candidates include a good query.
+
+Next: a planner model that writes 4 real candidates and a picker, on a second and third model
+(gpt-oss-120b), and a visit-reference code that adapts to released state (priced by the ledger like the
+text channel) instead of a fixed depth.
