@@ -14,6 +14,9 @@
 //                      halts instead of rotating. Every accepted release is recorded on exactly one key.
 //
 // The exhaustive checks are in test/rotation-ledger.test.ts.
+//
+// Superseded for rotation by src/guard/epoch-ledger.ts (M22): KeyLedger charges by key, not by where a
+// release's data came from, and accepts caller-supplied charges; see docs/research/M22_EPOCH_LEDGER.md.
 
 import { prefixBits, type PubTree } from './hard-cap-workflow.ts';
 
