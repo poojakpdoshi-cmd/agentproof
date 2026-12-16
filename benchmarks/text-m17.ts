@@ -719,7 +719,7 @@ const needWeight = (a: string): number[] => {
   (TRAIN_BY[a] as number[][]).forEach((seq, i) => seq.forEach((s, t) => { if (((TRAIN_NEEDED[a] as boolean[][])[i] as boolean[])[t]) w[s] = (w[s] as number) + 1; }));
   return w;
 };
-interface Design { name: string; part: Record<string, Partition>; resolver: boolean }
+interface ReleaseDesign { name: string; part: Record<string, Partition>; resolver: boolean }
 interface Eval { bits: number; failed: number; escalations: number; results: number }
 /** Charge and service of one agent's calls in a session under a partition, with or without the resolver. */
 function evalAgent(a: string, part: Partition, resolver: boolean, symbols: readonly number[], needed: readonly boolean[]): Eval {
@@ -770,7 +770,7 @@ for (const a of CALLERS) {
     frontier.push(`| ${a} | ${r.part.join('')}${tag ? ` (${tag})` : ''} | ${classCount(r.part)} | ${Math.max(0, r.plain.bits).toFixed(1)} | ${(100 * r.plain.failed).toFixed(1)}% | ${rr} | ${Math.max(0, r.res.bits).toFixed(1)} | ${r.res.escalations.toFixed(1)} | ${r.res.results.toFixed(2)} |`);
   }
 }
-const designs: Design[] = [
+const designs: ReleaseDesign[] = [
   { name: 'fine calls (M15)', part: { a0: FINE, a1: FINE, a4: FINE }, resolver: false },
   { name: 'M16: 3 classes chosen by bits only, outside serves a default member', part: Object.fromEntries(CALLERS.map((a) => [a, (PARTS_BY[a] as Map<number, Partition>).get(3) as Partition])), resolver: false },
   { name: 'M16: 2 classes chosen by bits only, default member', part: Object.fromEntries(CALLERS.map((a) => [a, (PARTS_BY[a] as Map<number, Partition>).get(2) as Partition])), resolver: false },
