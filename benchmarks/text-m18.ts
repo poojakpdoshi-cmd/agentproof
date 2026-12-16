@@ -840,8 +840,16 @@ const WORLDS = [{ name: 'sticky need (rho = 0.7)', rho: 0.7 }, { name: 'independ
 const CAPS = [Infinity, 4, 2];
 
 interface Pick { modes: ArgMode[]; bits: number; results: number }
-/** Per agent: best fixed mode per tool (lowest training argument bits) with mean results per call <= cap. Tools add up: each tool's charge depends on its own released history only. */
-function pickModes(a: string, train: Call[][], predict: NeedPredictor, cap: number): Pick {
+/** Largest number of results one call can return under this mode (fixed by the mode, before any call). */
+const modeMaxResults = (m: ArgMode) => (m.escalate || m.group === 1 ? 1 : m.group);
+/**
+ * Per agent: best fixed mode per tool (lowest training argument bits) within the results cap. M20 fix:
+ * `hard` (default) means every call returns at most `cap` results (a mode is allowed only if its
+ * worst case is within the cap). `hard = false` is the old M18 rule, which capped only the training
+ * mean and so let modes such as "read all 16" through under "cap 4". Tools add up: each tool's charge
+ * depends on its own released history only.
+ */
+function pickModes(a: string, train: Call[][], predict: NeedPredictor, cap: number, hard = true): Pick {
   const tools = TOOLS[a] as ToolSpec[];
   const stats = MODES.map((m) => {
     const acc = { bits: Array(A).fill(0) as number[], res: Array(A).fill(0) as number[], calls: Array(A).fill(0) as number[] };
@@ -859,7 +867,7 @@ function pickModes(a: string, train: Call[][], predict: NeedPredictor, cap: numb
   let best: Pick = { modes: [], bits: Infinity, results: Infinity };
   const idx = Array(A).fill(0) as number[];
   for (;;) {
-    if (idx.every((mi, t) => validMode(tools[t] as ToolSpec, MODES[mi] as ArgMode))) {
+    if (idx.every((mi, t) => validMode(tools[t] as ToolSpec, MODES[mi] as ArgMode) && (!hard || modeMaxResults(MODES[mi] as ArgMode) <= cap))) {
       let bits = 0;
       let res = 0;
       idx.forEach((mi, t) => {
@@ -920,14 +928,14 @@ for (const world of WORLDS) {
     PRED[a] = learnPredictor(A, TRAIN_CALLS[a] as Call[][]);
   });
   const picks: Record<string, Record<string, Pick>> = {};
-  const pickRows: string[] = ['| agent | design | modes t0..t3 | train argument bits per session | results per call |', '|---|---|---|---|---|'];
+  const pickRows: string[] = ['| agent | design | modes t0..t3 | train argument bits per session | mean results per call | max results per call |', '|---|---|---|---|---|---|'];
   for (const a of CALLERS) {
     const p = PRED[a] as ReturnType<typeof learnPredictor>;
     picks[a] = {};
-    for (const [name, pr, cap] of [['static', p.flat, Infinity], ['predicted', p.sticky, Infinity], ['static cap 4', p.flat, 4], ['predicted cap 4', p.sticky, 4], ['predicted cap 2', p.sticky, 2]] as [string, NeedPredictor, number][]) {
-      const pk = pickModes(a, TRAIN_CALLS[a] as Call[][], pr, cap);
+    for (const [name, pr, cap, hard] of [['static', p.flat, Infinity, true], ['predicted', p.sticky, Infinity, true], ['static hard cap 4', p.flat, 4, true], ['predicted hard cap 4', p.sticky, 4, true], ['predicted hard cap 2', p.sticky, 2, true], ['predicted mean cap 4 (old M18 label)', p.sticky, 4, false]] as [string, NeedPredictor, number, boolean][]) {
+      const pk = pickModes(a, TRAIN_CALLS[a] as Call[][], pr, cap, hard);
       (picks[a] as Record<string, Pick>)[name] = pk;
-      pickRows.push(`| ${a} | ${name} | ${pk.modes.map(modeName).join(', ')} | ${pk.bits.toFixed(1)} | ${pk.results.toFixed(2)} |`);
+      pickRows.push(`| ${a} | ${name} | ${pk.modes.map(modeName).join(', ')} | ${pk.bits.toFixed(1)} | ${pk.results.toFixed(2)} | ${Math.max(...pk.modes.map(modeMaxResults))} |`);
     }
   }
   lines.push('## Predictor learned on training traces: P(need | last need of the same tool), first call / last not needed / last needed', '', '| agent | t0 | t1 | t2 | t3 |', '|---|---|---|---|---|');
@@ -966,9 +974,10 @@ for (const world of WORLDS) {
       { name: 'M17 resolver scaled to the 64-symbol tool x argument alphabet (tool hidden)', bits: (_s, i, a) => { const e = flatResolver(a, (callsBy[i] as Record<string, Call[]>)[a] as Call[]); return { bits: e.bits, failed: 0, escalations: e.escalations, results: e.results }; } },
       { name: 'hierarchical, static escalation, no cap', bits: hier('static') },
       { name: 'hierarchical, predicted escalation, no cap', bits: hier('predicted') },
-      { name: 'hierarchical, static escalation, <= 4 results per call', bits: hier('static cap 4') },
-      { name: 'hierarchical, predicted escalation, <= 4 results per call (M18)', bits: hier('predicted cap 4') },
-      { name: 'hierarchical, predicted escalation, <= 2 results per call', bits: hier('predicted cap 2') },
+      { name: 'hierarchical, static escalation, hard cap: every call <= 4 results', bits: hier('static hard cap 4') },
+      { name: 'hierarchical, predicted escalation, hard cap: every call <= 4 results (M18, fixed in M20)', bits: hier('predicted hard cap 4') },
+      { name: 'hierarchical, predicted escalation, hard cap: every call <= 2 results', bits: hier('predicted hard cap 2') },
+      { name: 'hierarchical, predicted escalation, mean <= 4 results per call (old M18 "cap 4", not a hard cap)', bits: hier('predicted mean cap 4 (old M18 label)') },
     ];
     lines.push('| design | completed | budget for 50% / 90% completion (bits) | K1 calls (bits) | K2 calls (bits) | calls served | escalations per session | results per call |', '|---|---|---|---|---|---|---|---|');
     const done: boolean[][] = [];
@@ -1001,8 +1010,8 @@ for (const world of WORLDS) {
       const se = Math.sqrt(diffs.reduce((p, q) => p + (q - mean) ** 2, 0) / (n - 1) / n);
       return `${mean.toFixed(1)} bits (se ${se.toFixed(1)})`;
     };
-    lines.push('', `Paired differences in the larger secret charge per session (lower is better): M18 (predicted, cap 4) - static cap 4: ${pairedBits(8, 7)}; predicted - static, no cap: ${pairedBits(6, 5)}; M18 - exact arguments: ${pairedBits(8, 2)}; M18 - M17 resolver scaled to 64 symbols: ${pairedBits(8, 4)}; cap 4 - no cap (predicted): ${pairedBits(8, 6)}.`);
-    lines.push(`Paired completion differences in points: M18 (predicted, cap 4) - static cap 4: ${paired(8, 7)}; M18 - exact arguments: ${paired(8, 2)}; M18 - M17 X (arguments not modelled): ${paired(8, 1)}; M18 - fine tools (arguments not modelled): ${paired(8, 0)}; predicted - static, no cap: ${paired(6, 5)}.`, '');
+    lines.push('', `Paired differences in the larger secret charge per session (lower is better): M18 (predicted, hard cap 4) - static hard cap 4: ${pairedBits(8, 7)}; predicted - static, no cap: ${pairedBits(6, 5)}; M18 - exact arguments: ${pairedBits(8, 2)}; M18 - M17 resolver scaled to 64 symbols: ${pairedBits(8, 4)}; hard cap 4 - no cap (predicted): ${pairedBits(8, 6)}; hard cap 4 - old mean cap 4: ${pairedBits(8, 10)}.`);
+    lines.push(`Paired completion differences in points: M18 (predicted, hard cap 4) - static hard cap 4: ${paired(8, 7)}; M18 - exact arguments: ${paired(8, 2)}; M18 - M17 X (arguments not modelled): ${paired(8, 1)}; M18 - fine tools (arguments not modelled): ${paired(8, 0)}; predicted - static, no cap: ${paired(6, 5)}.`, '');
   }
 }
 console.log(lines.join('\n'));

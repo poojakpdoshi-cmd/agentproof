@@ -842,8 +842,16 @@ const WORLDS = [{ name: 'sticky need (rho = 0.7)', rho: 0.7 }, { name: 'independ
 const CAPS = [Infinity, 4, 2];
 
 interface Pick { modes: ArgMode[]; bits: number; results: number }
-/** Per agent: best fixed mode per tool (lowest training argument bits) with mean results per call <= cap. Tools add up: each tool's charge depends on its own released history only. */
-function pickModes(a: string, train: Call[][], predict: NeedPredictor, cap: number): Pick {
+/** Largest number of results one call can return under this mode (fixed by the mode, before any call). */
+const modeMaxResults = (m: ArgMode) => (m.escalate || m.group === 1 ? 1 : m.group);
+/**
+ * Per agent: best fixed mode per tool (lowest training argument bits) within the results cap. M20 fix:
+ * `hard` (default) means every call returns at most `cap` results (a mode is allowed only if its
+ * worst case is within the cap). `hard = false` is the old M18 rule, which capped only the training
+ * mean and so let modes such as "read all 16" through under "cap 4". Tools add up: each tool's charge
+ * depends on its own released history only.
+ */
+function pickModes(a: string, train: Call[][], predict: NeedPredictor, cap: number, hard = true): Pick {
   const tools = TOOLS[a] as ToolSpec[];
   const stats = MODES.map((m) => {
     const acc = { bits: Array(A).fill(0) as number[], res: Array(A).fill(0) as number[], calls: Array(A).fill(0) as number[] };
@@ -861,7 +869,7 @@ function pickModes(a: string, train: Call[][], predict: NeedPredictor, cap: numb
   let best: Pick = { modes: [], bits: Infinity, results: Infinity };
   const idx = Array(A).fill(0) as number[];
   for (;;) {
-    if (idx.every((mi, t) => validMode(tools[t] as ToolSpec, MODES[mi] as ArgMode))) {
+    if (idx.every((mi, t) => validMode(tools[t] as ToolSpec, MODES[mi] as ArgMode) && (!hard || modeMaxResults(MODES[mi] as ArgMode) <= cap))) {
       let bits = 0;
       let res = 0;
       idx.forEach((mi, t) => {
