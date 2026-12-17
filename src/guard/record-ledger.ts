@@ -57,7 +57,24 @@
 //   UNSOUND controls: 'lazy' (no flag bit: Kraft up to 2), unsafeIgnoreCaps (menus and S7 codes of holders
 //   ignore capped parents), and a d below log2 of the true range (under-declared; set in the check script).
 
+//
+// M34 (docs/research/M34_WIRED_DERIVE.md) wires S11 into this ledger's derive path:
+//   S12 A record may be created with a public domain and a value. The value is checked against the domain at
+//       creation: outside it, the record is refused (default) or kept as unbounded, and then every derive from
+//       it falls back to S5. `deriveSpec(record, parent, spec)` computes d with the range analyzer over the
+//       parent's domain, charges it as a declared derive (upfront recommended), produces the derived value with
+//       compile(spec) only, and gives the new record the analyzer's output domain, so a derive of a derive is
+//       bounded over its real parent's outputs. An unbounded spec, an unknown or unbounded parent domain, or a
+//       ledger without a declared mode falls back to S5 full inheritance. Values leave the ledger only through
+//       readValue, which is a read (S4): a context cannot get a value without the taint that pays for it.
+//   S13 A derive of a derive takes no more values than its parent: its computed bound is capped by the parent's
+//       (the analyzer's output domain can be looser than its count, e.g. a length step's outputs).
+//   UNSOUND controls: unsafeSkipDomainCheck (no check at creation), unsafeChainRootDomain (N16: a chained step
+//   analyzed on the root's domain), unsafeChainMinCap (N17, lazy: a chain shares one cap, its smallest d),
+//   unsafeChainSkipsParent (N18, upfront: a chained derive charges its parent's parents, not its parent).
+
 import { priceCode } from './epoch-ledger.ts';
+import { analyze, compile, domainSize, inDomain, type AnalyzeOptions, type Domain, type Spec } from './range-analyzer.ts';
 
 export interface RecordPolicy {
   /** Budget in bits per secret value. */
@@ -93,6 +110,25 @@ export interface RecordPolicy {
    * total. The flag argument needs 1 + min(c, d): the cap must start at d. Seen above 1 at B = 6 for N = 5..8.
    */
   unsafeLazyCapMinusFlag?: boolean;
+  /** M34 S12: a created value outside its declared domain is refused (default) or kept unbounded (S5 below it). */
+  outOfDomain?: 'refuse' | 's5';
+  /** M34 UNSOUND: values are not checked against the declared domain at creation. */
+  unsafeSkipDomainCheck?: boolean;
+  /** M34 UNSOUND N16: a derive of a derive is analyzed on the root's domain, not on its parent's output domain. */
+  unsafeChainRootDomain?: boolean;
+  /** M34 UNSOUND N17 (lazy): a chained derive shrinks its parent's cap to its own d (one shared cap, the smallest). */
+  unsafeChainMinCap?: boolean;
+  /** M34 UNSOUND N18 (upfront): a derive of a declared-derived record charges that record's parents, not it. */
+  unsafeChainSkipsParent?: boolean;
+}
+
+/** M34: how deriveSpec charged a derive. */
+export interface SpecDerive {
+  key: number;
+  /** Computed d (bits), or null for an S5 fallback. */
+  d: number | null;
+  /** Why the derive fell back to S5 (absent when d was computed). */
+  fallback?: 'unbounded-spec' | 'unbounded-parent' | 'no-declared-mode' | 'several-parents';
 }
 
 /** M32 S9: a declared derive edge from a derived version to its parents (S5 closure), with its cap left. */
@@ -115,6 +151,12 @@ export interface Version {
   publishedUsed: number;
   /** M30 S5: versions this one was derived from (closed under ancestry), by stable id. */
   ancestors: number[];
+  /** M34: public domain of the value (null = unbounded: derives below fall back to S5; undefined = none given). */
+  domain?: Domain | null;
+  /** M34 S13: upper bound on the number of values this version can take (a child of it takes no more). */
+  count?: number;
+  /** M34: the domain of the root this version descends from (used only by the UNSOUND N16 control). */
+  rootDomain?: Domain | null;
 }
 
 interface Key {
@@ -139,6 +181,7 @@ export class RecordLedger {
   private readonly taint = new Map<string, Set<number>>();
   private readonly ctxUsed = new Map<string, number>(); // `${ctx}|${v}` (per-context unsafe mode)
   private readonly edges = new Map<number, Edge>(); // M32: derived version idx -> declared edge
+  private readonly values = new Map<number, string>(); // M34: version idx -> value (only for records given one)
   private nextKey = 1;
   private nextSecret = 1;
 
@@ -191,10 +234,97 @@ export class RecordLedger {
     for (const c of act) this.shareOf.set(c, (this.shareOf.get(c) as number) + left / act.length);
   }
 
-  /** Creates a record with a fresh secret value and returns its first key. */
-  create(record: string): number {
+  /**
+   * Creates a record with a fresh secret value and returns its first key. M34 S12: with a public `domain`, the
+   * value (if given) is checked against it: outside the domain the record is refused (throws), or under
+   * outOfDomain 's5' kept with an unbounded domain, so that every derive from it falls back to S5.
+   */
+  create(record: string, opts: { domain?: Domain; value?: string } = {}): number {
     if (this.live.has(record)) throw new Error(`record '${record}' exists`);
-    return this.newVersion(record, this.nextSecret++);
+    let dom: Domain | null | undefined = opts.domain;
+    if (dom && opts.value !== undefined && !this.policy.unsafeSkipDomainCheck && !inDomain(opts.value, dom)) {
+      if ((this.policy.outOfDomain ?? 'refuse') === 'refuse') throw new Error(`create: value of '${record}' is outside its declared domain`);
+      dom = null;
+    }
+    const key = this.newVersion(record, this.nextSecret++);
+    const v = this.versions[this.versions.length - 1] as Version;
+    if (dom !== undefined) {
+      v.domain = dom;
+      if (dom) v.count = domainSize(dom);
+      v.rootDomain = opts.domain ?? null;
+    }
+    if (opts.value !== undefined) this.values.set(v.idx, opts.value);
+    return key;
+  }
+
+  /**
+   * M34 S12 (S11 wired in): a scheduled, public derive of `record` from one parent through `spec`. d is
+   * computed by the range analyzer over the parent's domain and charged as a declared derive; the derived value
+   * (when the parent has one) is compile(spec)(parent value), and the new record's domain is the analyzer's
+   * output domain. Falls back to S5 full inheritance when the spec or the parent's domain is unbounded, when
+   * the policy has no declared mode, or for several parents. Throws as deriveDeclared does when a parent cannot
+   * pay the upfront charge.
+   */
+  deriveSpec(record: string, parents: string | string[], spec: Spec, opt: AnalyzeOptions = {}): SpecDerive {
+    const ps = Array.isArray(parents) ? parents : [parents];
+    const pv = ps.map((p) => {
+      const i = this.live.get(p);
+      if (i === undefined) throw new Error(`unknown record '${p}'`);
+      return this.versions[i] as Version;
+    });
+    const one = pv.length === 1 ? (pv[0] as Version) : undefined;
+    const dom = one ? (this.policy.unsafeChainRootDomain ? one.rootDomain : one.domain) : undefined;
+    let b = one && dom ? analyze(spec, dom, opt) : null;
+    // S13: a function of the parent takes no more values than the parent (the bound of a chained derive is
+    // capped by its parent's count, e.g. the length of a 3-valued record has 3 values, not 10).
+    if (b && one?.count !== undefined && one.count < b.count) b = { ...b, count: one.count, d: Math.log2(one.count) };
+    let fallback: SpecDerive['fallback'];
+    if (!one) fallback = 'several-parents';
+    else if (!dom) fallback = 'unbounded-parent';
+    else if (!b) fallback = 'unbounded-spec';
+    else if (!this.policy.declared) fallback = 'no-declared-mode';
+    const key = fallback || !b ? this.deriveFrom(record, ps) : this.deriveDeclared(record, ps, b.d);
+    const v = this.versions[this.versions.length - 1] as Version;
+    // The derived record's values are compile(spec)'s outputs: bounded by the analyzer's output domain when it
+    // has one. After an S5 fallback with no bound, the record is unbounded too.
+    v.domain = b ? b.out : null;
+    if (b) v.count = b.count;
+    v.rootDomain = one ? (one.rootDomain ?? null) : null;
+    if (one) {
+      const x = this.values.get(one.idx);
+      if (x !== undefined) {
+        const y = compile(spec)(x);
+        if (v.domain && !inDomain(y, v.domain)) v.domain = null; // never trust a bound the value breaks
+        this.values.set(v.idx, y);
+      }
+    }
+    return fallback ? { key, d: null, fallback } : { key, d: (b as { d: number }).d };
+  }
+
+  /**
+   * M34: ctx reads the value behind `key`. The only way a value leaves the ledger, and always a read (S4): it
+   * taints ctx with the version (a charged 'read' if ctx is already tainted by something else).
+   */
+  readValue(ctx: string, key: number, observer = 'O1', valid?: Validity): { ok: true; value: string } | { ok: false; reason: string } {
+    const k = this.keys.get(key);
+    if (!k) return { ok: false, reason: 'unauthorized' };
+    const x = this.values.get(k.version);
+    if (x === undefined) return { ok: false, reason: 'no-value' };
+    const r = this.read(ctx, key, observer, valid);
+    return r.ok ? { ok: true, value: x } : { ok: false, reason: r.reason };
+  }
+
+  /** M34: the public domain of a record's live version (null = unbounded, undefined = none declared). */
+  domainOf(record: string): Domain | null | undefined {
+    const i = this.live.get(record);
+    return i === undefined ? undefined : (this.versions[i] as Version).domain;
+  }
+
+  /** M34: the secret id behind a record's live version. */
+  secretOf(record: string): number {
+    const i = this.live.get(record);
+    if (i === undefined) throw new Error(`unknown record '${record}'`);
+    return (this.versions[i] as Version).secret;
   }
 
   /**
@@ -232,11 +362,22 @@ export class RecordLedger {
     if (!mode) throw new Error('deriveDeclared needs policy.declared');
     if (!(d >= 0)) throw new Error('declared d must be >= 0');
     if (this.live.has(record)) throw new Error(`record '${record}' exists`);
-    const vs = parents.map((p) => {
+    let vs = parents.map((p) => {
       const v = this.live.get(p);
       if (v === undefined) throw new Error(`unknown record '${p}'`);
       return v;
     });
+    if (this.policy.unsafeChainSkipsParent && mode === 'upfront') {
+      // N18 UNSOUND: a parent that is itself a declared derive is replaced by its own parents.
+      vs = [...new Set(vs.flatMap((i) => this.edges.get(i)?.parents ?? [i]))];
+    }
+    if (this.policy.unsafeChainMinCap && mode !== 'upfront') {
+      // N17 UNSOUND: the chain keeps one cap, its smallest d (the parent's edge shrinks to d).
+      for (const i of vs) {
+        const e = this.edges.get(i);
+        if (e) e.left = Math.min(e.left, d);
+      }
+    }
     const now = mode === 'upfront' ? d : mode === 'lazy-flag' ? Math.min(1, d) : 0;
     const cap = mode === 'upfront' ? 0 : mode === 'lazy-flag' ? (this.policy.unsafeLazyCapMinusFlag ? Math.max(0, d - now) : d) : d;
     const anchorP = this.prices.get(this.anchor) as number;
@@ -468,6 +609,7 @@ export class RecordLedger {
     for (const [k, v] of this.shareOf) c.shareOf.set(k, v);
     for (const k of this.retired) c.retired.add(k);
     for (const [k, e] of this.edges) c.edges.set(k, { ...e, parents: [...e.parents] });
+    for (const [k, x] of this.values) c.values.set(k, x);
     c.nextKey = this.nextKey;
     c.nextSecret = this.nextSecret;
     return c;
