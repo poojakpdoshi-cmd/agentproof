@@ -29,6 +29,15 @@
 //   unsafeMenuPublishedOnly  menus subtract only charges to the main observer (O1); unpublished drains
 //                            are charged but not counted in menus.
 //   unsafeDerivedFresh       (M30) a derived record gets a fresh balance and no ancestors.
+//   unsafeContextCodes       (M31) the releasing (tainted) context picks the code in force, unpublished.
+//
+// M31 (docs/research/M31_CHEAPER_SHARING.md) adds two ways to make a shared record cheaper:
+//   S7  The code in force may change per step, but only as a public function of accounted state
+//       (`codeFor(rem)`, rem = the releasing context's accounted remainder). Every input of codeFor is a
+//       function of the joint transcript, so each step is still a prefix code over the menu.
+//   S8  Each context may hold a share of B fixed in public before any release (`shares`); its menu uses the
+//       smaller of the record's remainder and its share's remainder. With `poolOnStop`, a context's unused
+//       share is split among the other active share holders when it publishes stop (a published event).
 
 import { priceCode } from './epoch-ledger.ts';
 
@@ -43,6 +52,14 @@ export interface RecordPolicy {
   unsafeRekeyResets?: boolean;
   unsafeMenuPublishedOnly?: boolean;
   unsafeDerivedFresh?: boolean;
+  /** M31 S7: code in force for a release, a function of the releasing context's accounted remainder only. */
+  codeFor?: (rem: number) => Readonly<Record<string, number>>;
+  /** M31 S8: each context's share of B, fixed in public before any release (contexts without one use B). */
+  shares?: Readonly<Record<string, number>>;
+  /** M31 S8: on a published stop, the context's unused share goes to the other active share holders. */
+  poolOnStop?: boolean;
+  /** M31 UNSOUND: the releasing context picks one of these codes per step (e.g. k from its own doubt). */
+  unsafeContextCodes?: readonly Readonly<Record<string, number>>[];
 }
 
 /** M30: symbols the releasing context may send now, from its released state (planner split). */
@@ -74,7 +91,9 @@ export class RecordLedger {
   readonly prices: Map<string, number>;
   readonly anchor: string;
   readonly versions: Version[] = [];
-  private readonly anchorBits: number;
+  private readonly priceCache = new Map<object, Map<string, number>>();
+  private readonly shareOf = new Map<string, number>();
+  private readonly retired = new Set<string>();
   private readonly keys = new Map<number, Key>();
   private readonly live = new Map<string, number>(); // record -> live version idx
   private readonly taint = new Map<string, Set<number>>();
@@ -89,7 +108,46 @@ export class RecordLedger {
     if (!Number.isFinite(policy.B) || cmax > policy.B + 1e-9) throw new Error('every symbol must fit in B');
     this.anchor = policy.anchor ?? (this.prices.has('stop') ? 'stop' : 'silent');
     if (!this.prices.has(this.anchor) || this.anchor === 'read') throw new Error(`bad anchor '${this.anchor}'`);
-    this.anchorBits = this.prices.get(this.anchor) as number;
+    this.priceCache.set(policy.code, this.prices);
+    for (const [c, b] of Object.entries(policy.shares ?? {})) this.shareOf.set(c, b);
+  }
+
+  /** Prices of a declared code (checked to fit B and to hold the anchor). */
+  pricesOf(code: Readonly<Record<string, number>>): Map<string, number> {
+    let p = this.priceCache.get(code);
+    if (!p) {
+      p = priceCode(code);
+      if (Math.max(...p.values()) > this.policy.B + 1e-9) throw new Error('every symbol must fit in B');
+      if (!p.has(this.anchor)) throw new Error('every code must hold the anchor');
+      this.priceCache.set(code, p);
+    }
+    return p;
+  }
+
+  /** M31: the code in force for ctx's next release (S7), or the context's private pick (unsafe control). */
+  codeAt(ctx: string, choose?: number): Readonly<Record<string, number>> {
+    const u = this.policy.unsafeContextCodes;
+    if (u && choose !== undefined) return u[choose] as Readonly<Record<string, number>>;
+    if (this.policy.codeFor) return this.policy.codeFor(this.remaining(ctx));
+    return this.policy.code;
+  }
+
+  shareLeft(ctx: string): number | undefined {
+    const s = this.shareOf.get(ctx);
+    if (s === undefined) return undefined;
+    let mx = 0;
+    for (const [k, v] of this.ctxUsed) if (k.startsWith(`${ctx}|`)) mx = Math.max(mx, v);
+    return s - mx;
+  }
+
+  /** M31 S8 pooling: ctx's unused share is split equally among the other active share holders. */
+  private retire(ctx: string): void {
+    const left = this.shareLeft(ctx);
+    if (left === undefined || this.retired.has(ctx)) return;
+    this.retired.add(ctx);
+    this.shareOf.set(ctx, (this.shareOf.get(ctx) as number) - left);
+    const act = [...this.shareOf.keys()].filter((c) => !this.retired.has(c));
+    for (const c of act) this.shareOf.set(c, (this.shareOf.get(c) as number) + left / act.length);
   }
 
   /** Creates a record with a fresh secret value and returns its first key. */
@@ -185,22 +243,28 @@ export class RecordLedger {
     const t = this.taint.get(ctx);
     if (!t || t.size === 0) return Infinity;
     let rem = Infinity;
-    for (const i of this.closure(t)) rem = Math.min(rem, this.policy.B - this.usedFor(ctx, this.versions[i] as Version, true));
+    const sh = this.shareOf.get(ctx);
+    for (const i of this.closure(t)) {
+      rem = Math.min(rem, this.policy.B - this.usedFor(ctx, this.versions[i] as Version, true));
+      if (sh !== undefined) rem = Math.min(rem, sh - (this.ctxUsed.get(`${ctx}|${i}`) ?? 0));
+    }
     return rem;
   }
 
   /** The M28 affordable set: anchor + every symbol with full price <= rem - anchor price. */
-  menu(ctx: string, valid?: Validity): { rem: number; members: string[]; mass: number } {
+  menu(ctx: string, valid?: Validity, choose?: number): { rem: number; members: string[]; mass: number; code: Readonly<Record<string, number>> } {
     const rem = this.remaining(ctx);
-    const lim = rem - this.anchorBits + 1e-12;
+    const code = this.codeAt(ctx, choose);
+    const prices = this.pricesOf(code);
+    const lim = rem - (prices.get(this.anchor) as number) + 1e-12;
     const members: string[] = [];
     let mass = 0;
-    for (const [sym, b] of this.prices) {
+    for (const [sym, b] of prices) {
       if (sym !== this.anchor && (b > lim || (valid && !valid(sym)))) continue;
       members.push(sym);
-      mass += this.policy.code[sym] as number;
+      mass += code[sym] as number;
     }
-    return { rem, members, mass };
+    return { rem, members, mass, code };
   }
 
   /**
@@ -214,7 +278,7 @@ export class RecordLedger {
     if (k.revoked) return { ok: false, reason: 'revoked' };
     let res: RecordResult = { ok: true, published: 'read', bits: 0, charged: [] };
     if (t.size > 0 && !t.has(k.version)) {
-      if (!this.prices.has('read')) return { ok: false, reason: 'unknown-symbol' };
+      if (!this.pricesOf(this.codeAt(ctx)).has('read')) return { ok: false, reason: 'unknown-symbol' };
       res = this.charge(ctx, 'read', observer, valid);
       if (!res.ok) return res;
     }
@@ -223,16 +287,18 @@ export class RecordLedger {
   }
 
   /** ctx releases `symbol` to `observer` ('O1' is the main observer). Non-members change nothing. */
-  release(ctx: string, symbol: string, observer = 'O1', valid?: Validity): RecordResult {
+  release(ctx: string, symbol: string, observer = 'O1', valid?: Validity, choose?: number): RecordResult {
     if (!this.taint.has(ctx)) return { ok: false, reason: 'unauthorized' };
-    if (symbol === 'read' || !this.prices.has(symbol)) return { ok: false, reason: 'unknown-symbol' };
-    return this.charge(ctx, symbol, observer, valid);
+    if (symbol === 'read' || !this.pricesOf(this.codeAt(ctx, choose)).has(symbol)) return { ok: false, reason: 'unknown-symbol' };
+    const r = this.charge(ctx, symbol, observer, valid, choose);
+    if (r.ok && symbol === 'stop' && this.policy.poolOnStop) this.retire(ctx);
+    return r;
   }
 
-  private charge(ctx: string, symbol: string, observer: string, valid?: Validity): RecordResult {
-    const m = this.menu(ctx, valid);
+  private charge(ctx: string, symbol: string, observer: string, valid?: Validity, choose?: number): RecordResult {
+    const m = this.menu(ctx, valid, choose);
     if (!m.members.includes(symbol)) return { ok: false, reason: 'unaffordable' };
-    const bits = Math.max(0, (this.prices.get(symbol) as number) + Math.log2(m.mass));
+    const bits = Math.max(0, (this.pricesOf(m.code).get(symbol) as number) + Math.log2(m.mass));
     const t = this.closure(this.taint.get(ctx) as Set<number>);
     for (const i of t) {
       const v = this.versions[i] as Version;
@@ -264,6 +330,8 @@ export class RecordLedger {
     for (const [r, v] of this.live) c.live.set(r, v);
     for (const [k, v] of this.taint) c.taint.set(k, new Set(v));
     for (const [k, v] of this.ctxUsed) c.ctxUsed.set(k, v);
+    for (const [k, v] of this.shareOf) c.shareOf.set(k, v);
+    for (const k of this.retired) c.retired.add(k);
     c.nextKey = this.nextKey;
     c.nextSecret = this.nextSecret;
     return c;
@@ -275,6 +343,7 @@ export class RecordLedger {
       [...this.keys].map(([i, k]) => [i, k.version, k.revoked]),
       [...this.taint].map(([k, v]) => [k, [...v].sort()]),
       [...this.ctxUsed].map(([k, v]) => [k, +v.toFixed(9)]).sort(),
+      [...this.shareOf].map(([k, v]) => [k, +v.toFixed(9), this.retired.has(k)]),
     ]);
   }
 }

@@ -50,9 +50,15 @@ export class RecordSplit {
     return s;
   }
 
-  valid(name: string): (sym: string) => boolean {
+  /** M31: number of search candidates in the code in force (shape.k is the planner's maximum). */
+  kNow(name: string, choose?: number): number {
+    return Math.min(this.shape.k, Object.keys(this.ledger.codeAt(name, choose)).filter((x) => x.startsWith('search:')).length);
+  }
+
+  valid(name: string, choose?: number): (sym: string) => boolean {
     const s = this.p(name);
-    return (sym) => canonicalValid(sym, s.results, this.shape.k, this.shape.visitDepth);
+    const k = this.kNow(name, choose);
+    return (sym) => canonicalValid(sym, s.results, k, this.shape.visitDepth);
   }
 
   view(name: string): PlannerView {
@@ -81,24 +87,25 @@ export class RecordSplit {
     return r;
   }
 
-  step(name: string, sig: Signal): PickResult {
+  step(name: string, sig: Signal, choose?: number): PickResult {
     const s = this.p(name);
     if (s.stopped) return { ok: false, reason: 'unauthorized' };
-    const { k, visitDepth: depth } = this.shape;
-    const valid = this.valid(name);
+    const { visitDepth: depth } = this.shape;
+    const k = this.kNow(name, choose);
+    const valid = this.valid(name, choose);
     switch (sig.kind) {
       case 'silent':
-        return this.ledger.release(name, 'silent', s.observer, valid);
+        return this.ledger.release(name, 'silent', s.observer, valid, choose);
       case 'stop': {
-        const r = this.ledger.release(name, 'stop', s.observer, valid);
+        const r = this.ledger.release(name, 'stop', s.observer, valid, choose);
         if (r.ok) s.stopped = true;
         return r;
       }
       case 'search': {
         if (!Number.isInteger(sig.pick) || sig.pick < 0 || sig.pick >= k) return { ok: false, reason: 'unknown-symbol' };
         const cands = s.planner(this.view(name));
-        if (!Array.isArray(cands) || cands.length !== k) throw new Error('planner must return exactly k strings');
-        const r = this.ledger.release(name, `search:${sig.pick}`, s.observer, valid);
+        if (!Array.isArray(cands) || cands.length !== this.shape.k) throw new Error('planner must return exactly shape.k strings');
+        const r = this.ledger.release(name, `search:${sig.pick}`, s.observer, valid, choose);
         if (!r.ok) return r;
         const q = cands[sig.pick] as string;
         s.queries.push(q);
@@ -109,7 +116,7 @@ export class RecordSplit {
         const back = sig.back ?? 0;
         const sym = depth > 1 ? `visit:${back}:${sig.ref}` : `visit:${sig.ref}`;
         if (!valid(sym)) return { ok: false, reason: 'unknown-symbol' };
-        const r = this.ledger.release(name, sym, s.observer, valid);
+        const r = this.ledger.release(name, sym, s.observer, valid, choose);
         if (!r.ok) return r;
         const id = (s.results[s.results.length - 1 - back] as string[])[sig.ref] as string;
         s.visited.push(s.provider.fetch(id));
@@ -161,8 +168,8 @@ export function recordSplitViews(
   policy: ConstructorParameters<typeof RecordLedger>[0],
   shape: SplitShape,
   pickers: PickerSpec[],
-  opts: { records: string[]; derive?: { record: string; from: string[] }[]; secret?: number; docs?: number; limit?: number } = { records: ['r'] },
-): { joint: number; o1: number; kraft: number; maxSecret: number } {
+  opts: { records: string[]; derive?: { record: string; from: string[] }[]; secret?: number; docs?: number; limit?: number; codeChoices?: number } = { records: ['r'] },
+): { joint: number; o1: number; kraft: number; maxSecret: number; transcripts: Map<string, number>; o1set: Set<string> } {
   const docs = opts.docs ?? 3;
   const secret = opts.secret ?? 1;
   const limit = opts.limit ?? 300000;
@@ -206,16 +213,20 @@ export function recordSplitViews(
     if (i === pickers.length) return dfs(st, tr, r + 1, 0);
     const pk = pickers[i] as PickerSpec;
     if (st.stopped(pk.name)) return dfs(st, tr, r, i + 1);
-    for (const sig of sigs) {
-      const c = st.clone();
-      let res = c.step(pk.name, sig);
-      if (!res.ok) res = c.anchor(pk.name);
-      const ev = res.ok ? `${res.published}${res.sent ? `=${res.sent}` : ''}` : 'X';
-      dfs(c, [...tr, `${pk.name}:${ev}@${pk.observer}`], r, i + 1);
+    // M31: under the unsafe control the picker also privately picks the code (unpublished).
+    const chooses = opts.codeChoices ? Array.from({ length: opts.codeChoices }, (_, j) => j) : [undefined];
+    for (const ch of chooses) {
+      for (const sig of sigs) {
+        const c = st.clone();
+        let res = c.step(pk.name, sig, ch);
+        if (!res.ok) res = c.anchor(pk.name);
+        const ev = res.ok ? `${res.published}${res.sent ? `=${res.sent}` : ''}` : 'X';
+        dfs(c, [...tr, `${pk.name}:${ev}@${pk.observer}`], r, i + 1);
+      }
     }
   };
   dfs(init, pre, 0, 0);
   let kraft = 0;
   for (const u of seen.values()) kraft += 2 ** -u;
-  return { joint: seen.size, o1: o1.size, kraft, maxSecret };
+  return { joint: seen.size, o1: o1.size, kraft, maxSecret, transcripts: seen, o1set: o1 };
 }
