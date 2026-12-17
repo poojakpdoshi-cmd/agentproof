@@ -38,6 +38,20 @@
 //   S8  Each context may hold a share of B fixed in public before any release (`shares`); its menu uses the
 //       smaller of the record's remainder and its share's remainder. With `poolOnStop`, a context's unused
 //       share is split among the other active share holders when it publishes stop (a published event).
+//
+// M32 (docs/research/M32_DECLARED_DERIVE.md) replaces S5's full inheritance, per derive, by a declared leak:
+//   S9  A derive may publicly declare d: the derived value takes at most 2^d values as its parents vary (a
+//       fixed public function of the parents, checked against its range; never chosen by a tainted context).
+//       The derived record gets its own balance B and no full ancestors. Its parents are charged at most d
+//       bits in total through that derive, in one of two ways (policy.declared):
+//         'upfront'    d bits charged to every parent (and their S5 ancestors) at derive time; nothing later.
+//         'lazy-flag'  1 bit at derive time, then each release charged to the derived record (or anything
+//                      below it) flows to the parents as min(bits, cap left); the cap starts at d and is
+//                      shared by everything downstream. Description length 1 + min(c, d) keeps Kraft <= 1.
+//       Menus of contexts holding the derived record also respect every parent a release can reach: a parent
+//       constrains the menu unless the cap left on the path is below its remainder minus the anchor price.
+//   UNSOUND controls: 'lazy' (no flag bit: Kraft up to 2), unsafeIgnoreCaps (menus and S7 codes of holders
+//   ignore capped parents), and a d below log2 of the true range (under-declared; set in the check script).
 
 import { priceCode } from './epoch-ledger.ts';
 
@@ -60,6 +74,17 @@ export interface RecordPolicy {
   poolOnStop?: boolean;
   /** M31 UNSOUND: the releasing context picks one of these codes per step (e.g. k from its own doubt). */
   unsafeContextCodes?: readonly Readonly<Record<string, number>>[];
+  /** M32 S9: how a declared derive charges its parents ('lazy' is the UNSOUND no-flag variant). */
+  declared?: 'upfront' | 'lazy-flag' | 'lazy';
+  /** M32 UNSOUND: menus (and S7 codes) of a derived record's holders ignore the parents it flows to. */
+  unsafeIgnoreCaps?: boolean;
+}
+
+/** M32 S9: a declared derive edge from a derived version to its parents (S5 closure), with its cap left. */
+interface Edge {
+  parents: number[];
+  d: number;
+  left: number;
 }
 
 /** M30: symbols the releasing context may send now, from its released state (planner split). */
@@ -98,6 +123,7 @@ export class RecordLedger {
   private readonly live = new Map<string, number>(); // record -> live version idx
   private readonly taint = new Map<string, Set<number>>();
   private readonly ctxUsed = new Map<string, number>(); // `${ctx}|${v}` (per-context unsafe mode)
+  private readonly edges = new Map<number, Edge>(); // M32: derived version idx -> declared edge
   private nextKey = 1;
   private nextSecret = 1;
 
@@ -181,6 +207,68 @@ export class RecordLedger {
     return this.newVersion(record, this.nextSecret++, this.policy.unsafeDerivedFresh ? [] : this.closure(vs));
   }
 
+  /**
+   * M32 S9: a scheduled, public derive with declared leak d (bits). The new record gets its own balance and
+   * no full ancestors; its parents (and their S5 ancestors) are charged at most d bits in total through it.
+   * Refused (throws) if a parent cannot pay the derive-time charge while keeping the anchor reserve.
+   */
+  deriveDeclared(record: string, parents: string[], d: number): number {
+    const mode = this.policy.declared;
+    if (!mode) throw new Error('deriveDeclared needs policy.declared');
+    if (!(d >= 0)) throw new Error('declared d must be >= 0');
+    if (this.live.has(record)) throw new Error(`record '${record}' exists`);
+    const vs = parents.map((p) => {
+      const v = this.live.get(p);
+      if (v === undefined) throw new Error(`unknown record '${p}'`);
+      return v;
+    });
+    const now = mode === 'upfront' ? d : mode === 'lazy-flag' ? Math.min(1, d) : 0;
+    const cap = mode === 'upfront' ? 0 : mode === 'lazy-flag' ? Math.max(0, d - now) : d;
+    const anchorP = this.prices.get(this.anchor) as number;
+    const amounts = this.flow(vs, now);
+    for (const [i, a] of amounts) {
+      if (a > 0 && (this.versions[i] as Version).used + a > this.policy.B - anchorP + 1e-9) throw new Error('derive: a parent cannot pay the declared charge');
+    }
+    for (const [i, a] of this.flow(vs, now, true)) (this.versions[i] as Version).used += a;
+    const key = this.newVersion(record, this.nextSecret++, []);
+    this.edges.set(this.versions.length - 1, { parents: this.closure(vs), d, left: cap });
+    return key;
+  }
+
+  /**
+   * M32: amounts a charge of `bits` to the versions `start` (and their S5 ancestors) puts on every version,
+   * flowing through declared edges as min(amount, cap left). With `commit`, edge caps are used up.
+   */
+  private flow(start: Iterable<number>, bits: number, commit = false): Map<number, number> {
+    const amt = new Map<number, number>();
+    for (const i of this.closure(start)) amt.set(i, bits);
+    for (let i = this.versions.length - 1; i >= 0; i -= 1) {
+      const a = amt.get(i);
+      const e = this.edges.get(i);
+      if (!a || !e) continue;
+      const f = Math.min(a, e.left);
+      if (commit) e.left -= f;
+      if (f <= 0) continue;
+      for (const p of this.closure(e.parents)) amt.set(p, Math.max(amt.get(p) ?? 0, f));
+    }
+    return amt;
+  }
+
+  /** M32: per version a release by a holder of `vs` can reach, the most it can be charged (Infinity = full). */
+  private reach(vs: Iterable<number>): Map<number, number> {
+    const cap = new Map<number, number>();
+    for (const i of this.closure(vs)) cap.set(i, Infinity);
+    for (let i = this.versions.length - 1; i >= 0; i -= 1) {
+      const c = cap.get(i);
+      const e = this.edges.get(i);
+      if (c === undefined || !e) continue;
+      const f = Math.min(c, e.left);
+      if (f <= 0) continue;
+      for (const p of this.closure(e.parents)) cap.set(p, Math.max(cap.get(p) ?? 0, f));
+    }
+    return cap;
+  }
+
   /** Versions charged by a release of a context holding `vs`: the versions and all their ancestors. */
   closure(vs: Iterable<number>): number[] {
     const out = new Set<number>();
@@ -248,6 +336,16 @@ export class RecordLedger {
       rem = Math.min(rem, this.policy.B - this.usedFor(ctx, this.versions[i] as Version, true));
       if (sh !== undefined) rem = Math.min(rem, sh - (this.ctxUsed.get(`${ctx}|${i}`) ?? 0));
     }
+    if (this.edges.size > 0 && !this.policy.unsafeIgnoreCaps) {
+      // M32: a parent reached through a declared edge constrains the menu unless the cap left on the path
+      // stays below its remainder minus the anchor price (then no release can push it past B).
+      const anchorP = this.prices.get(this.anchor) as number;
+      for (const [i, c] of this.reach(t)) {
+        if (c === Infinity) continue;
+        const r = this.policy.B - this.usedFor(ctx, this.versions[i] as Version, true);
+        if (c + anchorP > r + 1e-12) rem = Math.min(rem, r);
+      }
+    }
     return rem;
   }
 
@@ -299,13 +397,16 @@ export class RecordLedger {
     const m = this.menu(ctx, valid, choose);
     if (!m.members.includes(symbol)) return { ok: false, reason: 'unaffordable' };
     const bits = Math.max(0, (this.pricesOf(m.code).get(symbol) as number) + Math.log2(m.mass));
-    const t = this.closure(this.taint.get(ctx) as Set<number>);
-    for (const i of t) {
+    const amounts = this.flow(this.taint.get(ctx) as Set<number>, bits, true);
+    const t: number[] = [];
+    for (const [i, a] of [...amounts].sort((x, y) => x[0] - y[0])) {
+      if (a <= 0) continue;
+      t.push(i);
       const v = this.versions[i] as Version;
-      v.used += bits;
-      if (observer === 'O1') v.publishedUsed += bits;
+      v.used += a;
+      if (observer === 'O1') v.publishedUsed += a;
       const key = `${ctx}|${i}`;
-      this.ctxUsed.set(key, (this.ctxUsed.get(key) ?? 0) + bits);
+      this.ctxUsed.set(key, (this.ctxUsed.get(key) ?? 0) + a);
     }
     return { ok: true, published: symbol, bits, charged: t };
   }
@@ -332,6 +433,7 @@ export class RecordLedger {
     for (const [k, v] of this.ctxUsed) c.ctxUsed.set(k, v);
     for (const [k, v] of this.shareOf) c.shareOf.set(k, v);
     for (const k of this.retired) c.retired.add(k);
+    for (const [k, e] of this.edges) c.edges.set(k, { ...e, parents: [...e.parents] });
     c.nextKey = this.nextKey;
     c.nextSecret = this.nextSecret;
     return c;
@@ -344,6 +446,7 @@ export class RecordLedger {
       [...this.taint].map(([k, v]) => [k, [...v].sort()]),
       [...this.ctxUsed].map(([k, v]) => [k, +v.toFixed(9)]).sort(),
       [...this.shareOf].map(([k, v]) => [k, +v.toFixed(9), this.retired.has(k)]),
+      [...this.edges].map(([k, e]) => [k, +e.left.toFixed(9)]),
     ]);
   }
 }
