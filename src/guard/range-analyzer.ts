@@ -234,6 +234,13 @@ export function compile(spec: Spec): (x: string) => string {
   }
 }
 
+/** M34: is `x` one of the values the public domain describes (alphabet and length range)? */
+export function inDomain(x: string, dom: Domain): boolean {
+  if (x.length < dom.minLen || x.length > dom.maxLen) return false;
+  for (const ch of x) if (!dom.alphabet.includes(ch)) return false;
+  return true;
+}
+
 /** Every value of a (small) domain, in a fixed order. */
 export function* enumerate(dom: Domain): Generator<string> {
   for (let L = dom.minLen; L <= dom.maxLen; L += 1) {
