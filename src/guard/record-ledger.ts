@@ -72,6 +72,22 @@
 //   UNSOUND controls: unsafeSkipDomainCheck (no check at creation), unsafeChainRootDomain (N16: a chained step
 //   analyzed on the root's domain), unsafeChainMinCap (N17, lazy: a chain shares one cap, its smallest d),
 //   unsafeChainSkipsParent (N18, upfront: a chained derive charges its parent's parents, not its parent).
+//
+// M35 (docs/research/M35_DEFERRED_DERIVE.md) defers the upfront charge to the first read:
+//   S14 Deferred upfront ('deferred'). A derive charges nothing when it is made. When a version is first read
+//       (openWith, read or readValue: each is a scheduled public event or itself a charged 'read', so the
+//       charge depends only on what the ledger has already counted, the S7 principle), every pending derive
+//       edge above it is charged along the composed bound: edge e (child c -> parent p, bound d_e) charges p
+//       min(d_e, smallest d on the path from the read version up to e), unless an earlier read version below e
+//       is the read version or an ancestor of it (its value is a function of what was already paid for). Charges
+//       through one edge add up (siblings reveal their joint values) and stop at d_e, so each parent pays at most
+//       what upfront pays and an unread intermediate costs the root only what its read descendants reveal: a
+//       chain whose middle record nobody holds costs one pipe derive. A read whose charges a parent cannot pay
+//       (keeping the anchor reserve) is refused.
+//   UNSOUND controls: unsafeDeferStopsAtUnread (N19: the charge stops at an intermediate nobody has read, so the
+//   root escapes), unsafeDeferMaxNotSum (N20: charges through one edge take the max, not the sum, so siblings go
+//   free), unsafeDeferPrivateTrigger (N21: the charge fires at the holder's first non-anchor release, a choice
+//   the holder makes from its value, instead of at the read).
 
 import { priceCode } from './epoch-ledger.ts';
 import { analyze, compile, domainSize, inDomain, type AnalyzeOptions, type Domain, type Spec } from './range-analyzer.ts';
@@ -96,7 +112,7 @@ export interface RecordPolicy {
   /** M31 UNSOUND: the releasing context picks one of these codes per step (e.g. k from its own doubt). */
   unsafeContextCodes?: readonly Readonly<Record<string, number>>[];
   /** M32 S9: how a declared derive charges its parents ('lazy' is the UNSOUND no-flag variant). */
-  declared?: 'upfront' | 'lazy-flag' | 'lazy';
+  declared?: 'upfront' | 'lazy-flag' | 'lazy' | 'deferred';
   /** M32 UNSOUND: menus (and S7 codes) of a derived record's holders ignore the parents it flows to. */
   unsafeIgnoreCaps?: boolean;
   /**
@@ -120,6 +136,12 @@ export interface RecordPolicy {
   unsafeChainMinCap?: boolean;
   /** M34 UNSOUND N18 (upfront): a derive of a declared-derived record charges that record's parents, not it. */
   unsafeChainSkipsParent?: boolean;
+  /** M35 UNSOUND N19 (deferred): a read charges pending edges only up to the first parent nobody has read. */
+  unsafeDeferStopsAtUnread?: boolean;
+  /** M35 UNSOUND N20 (deferred): charges through one edge take the largest need, not the sum (siblings free). */
+  unsafeDeferMaxNotSum?: boolean;
+  /** M35 UNSOUND N21 (deferred): pending charges fire at the holder's first non-anchor release, not at the read. */
+  unsafeDeferPrivateTrigger?: boolean;
 }
 
 /** M34: how deriveSpec charged a derive. */
@@ -136,6 +158,15 @@ interface Edge {
   parents: number[];
   d: number;
   left: number;
+  /** M35 S14: a deferred upfront edge, charged when the child or a descendant is first read. */
+  pending?: boolean;
+  /** M35: bits charged through this edge so far (<= d). */
+  paid?: number;
+  /**
+   * M35: the read versions at or below the child that are charged through this edge, none a function of another,
+   * each with the bits charged for it (a later read of an ancestor of some of them takes their place).
+   */
+  seen?: [number, number][];
 }
 
 /** M30: symbols the releasing context may send now, from its released state (planner split). */
@@ -379,7 +410,7 @@ export class RecordLedger {
       }
     }
     const now = mode === 'upfront' ? d : mode === 'lazy-flag' ? Math.min(1, d) : 0;
-    const cap = mode === 'upfront' ? 0 : mode === 'lazy-flag' ? (this.policy.unsafeLazyCapMinusFlag ? Math.max(0, d - now) : d) : d;
+    const cap = mode === 'upfront' || mode === 'deferred' ? 0 : mode === 'lazy-flag' ? (this.policy.unsafeLazyCapMinusFlag ? Math.max(0, d - now) : d) : d;
     const anchorP = this.prices.get(this.anchor) as number;
     const amounts = this.flow(vs, now);
     for (const [i, a] of amounts) {
@@ -387,8 +418,83 @@ export class RecordLedger {
     }
     for (const [i, a] of this.flow(vs, now, true)) (this.versions[i] as Version).used += a;
     const key = this.newVersion(record, this.nextSecret++, []);
-    this.edges.set(this.versions.length - 1, { parents: this.closure(vs), d, left: cap });
+    const edge: Edge = { parents: this.closure(vs), d, left: cap };
+    if (mode === 'deferred') Object.assign(edge, { pending: true, paid: 0, seen: [] });
+    this.edges.set(this.versions.length - 1, edge);
     return key;
+  }
+
+  /** M35: v and every version above it through pending (deferred) edges. */
+  private pendingPath(v: number): Set<number> {
+    const out = new Set<number>([v]);
+    const todo = [v];
+    while (todo.length) {
+      const e = this.edges.get(todo.pop() as number);
+      if (!e?.pending) continue;
+      for (const p of e.parents) if (!out.has(p)) (out.add(p), todo.push(p));
+    }
+    return out;
+  }
+
+  /** M35: is version i held (in any context's taint)? */
+  private isRead(i: number): boolean {
+    for (const t of this.taint.values()) if (t.has(i)) return true;
+    return false;
+  }
+
+  /**
+   * M35 S14: charges the first read of version v puts on the parents of pending edges above it (amount per
+   * version). With `commit` the edges record v and what they were paid. Idempotent: a second read of v (or of
+   * anything already covered) charges nothing.
+   */
+  private settle(v: number, commit: boolean): Map<number, number> {
+    const amounts = new Map<number, number>();
+    const path = this.pendingPath(v);
+    const todo: { node: number; need: number }[] = [{ node: v, need: Infinity }];
+    const done = new Set<number>();
+    while (todo.length) {
+      const { node, need } = todo.pop() as { node: number; need: number };
+      if (done.has(node)) continue;
+      done.add(node);
+      const e = this.edges.get(node);
+      if (!e?.pending) continue;
+      const seen = e.seen as [number, number][];
+      if (seen.some(([y]) => path.has(y))) continue; // v is a function of a version already paid for below e
+      const n = Math.min(need, e.d);
+      const paid = e.paid as number;
+      // Earlier reads below e that are functions of v: v's charge includes what they already paid.
+      const sub = seen.filter(([y]) => y !== v && this.pendingPath(y).has(v));
+      const credit = sub.reduce((a, [, c]) => a + c, 0);
+      const delta = this.policy.unsafeDeferMaxNotSum ? Math.max(0, n - paid) : Math.max(0, Math.min(n - credit, e.d - paid));
+      if (commit) {
+        e.seen = [...seen.filter((x) => !sub.includes(x)), [v, credit + delta]];
+        e.paid = paid + delta;
+      }
+      if (delta > 0) for (const [i, a] of this.flow(e.parents, delta)) amounts.set(i, (amounts.get(i) ?? 0) + a);
+      for (const p of e.parents) {
+        if (!this.edges.get(p)?.pending) continue;
+        if (this.policy.unsafeDeferStopsAtUnread && !this.isRead(p)) continue; // N19 UNSOUND
+        todo.push({ node: p, need: n });
+      }
+    }
+    return amounts;
+  }
+
+  /** M35: true if the first read of v can be paid (every parent keeps its anchor reserve). */
+  private settleAffordable(v: number): boolean {
+    const anchorP = this.prices.get(this.anchor) as number;
+    for (const [i, a] of this.settle(v, false)) if ((this.versions[i] as Version).used + a > this.policy.B - anchorP + 1e-9) return false;
+    return true;
+  }
+
+  private settleCommit(v: number): void {
+    for (const [i, a] of this.settle(v, true)) (this.versions[i] as Version).used += a;
+  }
+
+  /** M35: bits charged so far through the deferred edge into `record`'s live version (undefined if none). */
+  deferredPaid(record: string): number | undefined {
+    const i = this.live.get(record);
+    return i === undefined ? undefined : this.edges.get(i)?.paid;
   }
 
   /**
@@ -487,6 +593,10 @@ export class RecordLedger {
     for (const id of keys) {
       const k = this.keys.get(id);
       if (!k || k.revoked) throw new Error('openWith: unknown or revoked key');
+      if (this.policy.declared === 'deferred' && !this.policy.unsafeDeferPrivateTrigger) {
+        if (!this.settleAffordable(k.version)) throw new Error('openWith: a parent cannot pay the deferred charge');
+        this.settleCommit(k.version);
+      }
       t.add(k.version);
     }
   }
@@ -550,11 +660,14 @@ export class RecordLedger {
     if (!t || !k) return { ok: false, reason: 'unauthorized' };
     if (k.revoked) return { ok: false, reason: 'revoked' };
     let res: RecordResult = { ok: true, published: 'read', bits: 0, charged: [] };
+    const defer = this.policy.declared === 'deferred' && !this.policy.unsafeDeferPrivateTrigger;
+    if (defer && !this.settleAffordable(k.version)) return { ok: false, reason: 'unaffordable' };
     if (t.size > 0 && !t.has(k.version)) {
       if (!this.pricesOf(this.codeAt(ctx)).has('read')) return { ok: false, reason: 'unknown-symbol' };
       res = this.charge(ctx, 'read', observer, valid);
       if (!res.ok) return res;
     }
+    if (defer) this.settleCommit(k.version);
     t.add(k.version);
     return res;
   }
@@ -569,6 +682,10 @@ export class RecordLedger {
   }
 
   private charge(ctx: string, symbol: string, observer: string, valid?: Validity, choose?: number): RecordResult {
+    if (this.policy.declared === 'deferred' && this.policy.unsafeDeferPrivateTrigger && symbol !== this.anchor) {
+      // N21 UNSOUND: the pending charges of what ctx holds fire only now, when ctx chooses a non-anchor symbol.
+      for (const v of this.taint.get(ctx) ?? []) this.settleCommit(v);
+    }
     const m = this.menu(ctx, valid, choose);
     if (!m.members.includes(symbol)) return { ok: false, reason: 'unaffordable' };
     const bits = Math.max(0, (this.pricesOf(m.code).get(symbol) as number) + Math.log2(m.mass));
@@ -608,7 +725,7 @@ export class RecordLedger {
     for (const [k, v] of this.ctxUsed) c.ctxUsed.set(k, v);
     for (const [k, v] of this.shareOf) c.shareOf.set(k, v);
     for (const k of this.retired) c.retired.add(k);
-    for (const [k, e] of this.edges) c.edges.set(k, { ...e, parents: [...e.parents] });
+    for (const [k, e] of this.edges) c.edges.set(k, { ...e, parents: [...e.parents], ...(e.seen ? { seen: e.seen.map(([a, b]) => [a, b] as [number, number]) } : {}) });
     for (const [k, x] of this.values) c.values.set(k, x);
     c.nextKey = this.nextKey;
     c.nextSecret = this.nextSecret;
@@ -622,7 +739,7 @@ export class RecordLedger {
       [...this.taint].map(([k, v]) => [k, [...v].sort()]),
       [...this.ctxUsed].map(([k, v]) => [k, +v.toFixed(9)]).sort(),
       [...this.shareOf].map(([k, v]) => [k, +v.toFixed(9), this.retired.has(k)]),
-      [...this.edges].map(([k, e]) => [k, +e.left.toFixed(9)]),
+      [...this.edges].map(([k, e]) => [k, +e.left.toFixed(9), e.paid === undefined ? null : +e.paid.toFixed(9), e.seen ? e.seen.map(([a, b]) => `${a}:${b.toFixed(9)}`).sort() : null]),
     ]);
   }
 }

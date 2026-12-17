@@ -37,7 +37,7 @@ export interface HolderDef {
 export interface ChainCase {
   B: number;
   R: number;
-  mode: 'upfront' | 'lazy-flag';
+  mode: 'upfront' | 'lazy-flag' | 'deferred';
   root: Domain;
   derived: DerivedDef[];
   holders: HolderDef[];
