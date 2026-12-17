@@ -50,6 +50,10 @@
 //                      shared by everything downstream. Description length 1 + min(c, d) keeps Kraft <= 1.
 //       Menus of contexts holding the derived record also respect every parent a release can reach: a parent
 //       constrains the menu unless the cap left on the path is below its remainder minus the anchor price.
+//       M33 correction: the lazy cap starts at d (not d - 1), so a lazy derive charges at most 1 + d in total.
+//   S10 (M33) A release by a context that holds a parent in full does not use up the cap of a derive below that
+//       parent (the parent already pays the full release). The M32 rule (unsafeCoveredUsesCap) let the cap run
+//       out unpaid and leaked up to the cap through later derivative-only holders.
 //   UNSOUND controls: 'lazy' (no flag bit: Kraft up to 2), unsafeIgnoreCaps (menus and S7 codes of holders
 //   ignore capped parents), and a d below log2 of the true range (under-declared; set in the check script).
 
@@ -78,6 +82,17 @@ export interface RecordPolicy {
   declared?: 'upfront' | 'lazy-flag' | 'lazy';
   /** M32 UNSOUND: menus (and S7 codes) of a derived record's holders ignore the parents it flows to. */
   unsafeIgnoreCaps?: boolean;
+  /**
+   * M33 UNSOUND (the M32 behaviour): a release by a context that holds both a parent and its declared derivative
+   * still uses up the derive's cap, although the parent is already charged in full for that release. The cap
+   * then runs out without the parent being charged, and later releases by derivative-only holders go free.
+   */
+  unsafeCoveredUsesCap?: boolean;
+  /**
+   * M33 UNSOUND (the M32 behaviour): lazy + flag caps later flows at d - 1, so the parent is charged at most d in
+   * total. The flag argument needs 1 + min(c, d): the cap must start at d. Seen above 1 at B = 6 for N = 5..8.
+   */
+  unsafeLazyCapMinusFlag?: boolean;
 }
 
 /** M32 S9: a declared derive edge from a derived version to its parents (S5 closure), with its cap left. */
@@ -223,7 +238,7 @@ export class RecordLedger {
       return v;
     });
     const now = mode === 'upfront' ? d : mode === 'lazy-flag' ? Math.min(1, d) : 0;
-    const cap = mode === 'upfront' ? 0 : mode === 'lazy-flag' ? Math.max(0, d - now) : d;
+    const cap = mode === 'upfront' ? 0 : mode === 'lazy-flag' ? (this.policy.unsafeLazyCapMinusFlag ? Math.max(0, d - now) : d) : d;
     const anchorP = this.prices.get(this.anchor) as number;
     const amounts = this.flow(vs, now);
     for (const [i, a] of amounts) {
@@ -247,9 +262,13 @@ export class RecordLedger {
       const e = this.edges.get(i);
       if (!a || !e) continue;
       const f = Math.min(a, e.left);
-      if (commit) e.left -= f;
       if (f <= 0) continue;
-      for (const p of this.closure(e.parents)) amt.set(p, Math.max(amt.get(p) ?? 0, f));
+      const ps = this.closure(e.parents);
+      // M33 S10: if every parent is already charged at least the full amount for this release (the releasing
+      // context holds them, or another path reached them in full), the release costs the cap nothing.
+      if (!this.policy.unsafeCoveredUsesCap && ps.every((p) => (amt.get(p) ?? 0) >= a - 1e-12)) continue;
+      if (commit) e.left -= f;
+      for (const p of ps) amt.set(p, Math.max(amt.get(p) ?? 0, f));
     }
     return amt;
   }
@@ -314,6 +333,21 @@ export class RecordLedger {
 
   open(ctx: string): void {
     if (!this.taint.has(ctx)) this.taint.set(ctx, new Set());
+  }
+
+  /**
+   * M33: a scheduled, public start where ctx is handed several records at once before it releases anything
+   * (e.g. a context that holds a key and a token derived from it). Not a release; refused once ctx is tainted.
+   */
+  openWith(ctx: string, keys: number[]): void {
+    this.open(ctx);
+    const t = this.taint.get(ctx) as Set<number>;
+    if (t.size > 0) throw new Error('openWith: context already holds records');
+    for (const id of keys) {
+      const k = this.keys.get(id);
+      if (!k || k.revoked) throw new Error('openWith: unknown or revoked key');
+      t.add(k.version);
+    }
   }
 
   taintOf(ctx: string): number[] {

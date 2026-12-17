@@ -21,7 +21,7 @@ test('S9 upfront: the parent pays d at derive time and nothing after', () => {
   near(l.secretCharge(2), 8, 'the token pays its own balance');
 });
 
-test('S9 lazy + flag: 1 bit now, then flows capped at d - 1, cap shared down a chain', () => {
+test('S9 lazy + flag: 1 bit now, then flows capped at d (M33 correction), cap shared down a chain', () => {
   const l = new RecordLedger({ B: 10, code: C, anchor: 'silent', declared: 'lazy-flag' });
   l.create('key');
   const t = l.deriveDeclared('tok', ['key'], 3);
@@ -33,10 +33,10 @@ test('S9 lazy + flag: 1 bit now, then flows capped at d - 1, cap shared down a c
   l.open('Q');
   l.read('P', t);
   l.read('Q', t2);
-  assert.ok(l.release('Q', 'a').ok); // 2 bits: tok gets min(2, 1) = 1, key gets min(1, 1) = 1
-  near(l.secretCharge(1), 3, 'key at d');
+  assert.ok(l.release('Q', 'a').ok); // 2 bits: tok gets min(2, 2) = 2, key gets min(2, 2) = 2
+  near(l.secretCharge(1), 4, 'key at 1 + d');
   assert.ok(l.release('P', 'a').ok);
-  near(l.secretCharge(1), 3, 'cap used up: no more charge to the key');
+  near(l.secretCharge(1), 4, 'cap used up: no more charge to the key');
 });
 
 test('S9: a derive the parent cannot pay is refused; holder menus respect the parent remainder', () => {
@@ -78,9 +78,9 @@ test('S9 (and S9 + S7) keep Kraft <= 1 against a token holder that acts on the t
 
 test('negative controls: no flag, under-declared, undeclared, caps ignored by holder menus', () => {
   assert.ok(solve(setup({ name: '', mode: 'lazy', d: 2 }, 6), 5, 4).kraft > 1, 'lazy without the flag bit');
-  for (const mode of ['upfront', 'lazy-flag'] as const) {
-    assert.ok(solve(setup({ name: '', mode, d: 1 }, 6), 5, 4).kraft > 1.5, `${mode} under-declared`);
-  }
+  assert.ok(solve(setup({ name: '', mode: 'upfront', d: 1 }, 6), 5, 4).kraft > 1.5, 'upfront under-declared by 1 bit');
+  // M33: lazy + flag charges up to 1 + d, so it absorbs one bit of under-declaration; two bits show.
+  assert.ok(solve(setup({ name: '', mode: 'lazy-flag', d: 1 }, 6), 5, 8).kraft > 1.5, 'lazy-flag under-declared by 2 bits');
   assert.ok(solve(setup({ name: '', mode: 'fresh' }, 6), 5, 4).kraft > 3, 'undeclared, fresh balance');
   const n10 = solve(setup({ name: '', mode: 'lazy-flag', d: 4, s7: true, ignoreCaps: true }, 6), 5, 2);
   assert.ok(n10.maxKey > 6, `caps ignored: key charged ${n10.maxKey}`);
