@@ -94,6 +94,26 @@ export function stepCode(k: number, resultCap: number, p: { silent: number; stop
   return code;
 }
 
+/**
+ * M28 validity of a step symbol from released state (shared by PlannerSplit and the M30 RecordSplit):
+ * searches, stop, silent and query are valid; a visit slot is valid if its list exists, the slot is filled
+ * and the slot is its document's canonical name (in no more recent list within the depth, first in its list).
+ */
+export function canonicalValid(sym: string, results: readonly (readonly string[])[], k: number, depth: number): boolean {
+  if (sym === 'silent' || sym === 'stop' || sym === 'query') return true;
+  if (sym.startsWith('search:')) return Number(sym.slice(7)) < k;
+  if (!sym.startsWith('visit:')) return false;
+  const parts = sym.split(':').map(Number);
+  const h = depth > 1 ? (parts[1] as number) : 0;
+  const j = depth > 1 ? (parts[2] as number) : (parts[1] as number);
+  const list = results[results.length - 1 - h];
+  if (!list || j >= list.length) return false;
+  const doc = list[j] as string;
+  if (list.indexOf(doc) !== j) return false;
+  for (let g = 0; g < h; g += 1) if ((results[results.length - 1 - g] as readonly string[]).includes(doc)) return false;
+  return true;
+}
+
 export class PlannerSplit {
   readonly ledger: EpochLedger;
   readonly opts: SplitOptions;
@@ -213,19 +233,7 @@ export class PlannerSplit {
    * Searches, stop, silent and the text symbol are always valid; anything else is not.
    */
   validSymbol(sym: string): boolean {
-    if (sym === 'silent' || sym === 'stop' || sym === 'query') return true;
-    if (sym.startsWith('search:')) return Number(sym.slice(7)) < this.opts.k;
-    if (!sym.startsWith('visit:')) return false;
-    const depth = this.opts.visitDepth ?? 1;
-    const parts = sym.split(':').map(Number);
-    const h = depth > 1 ? (parts[1] as number) : 0;
-    const j = depth > 1 ? (parts[2] as number) : (parts[1] as number);
-    const list = this.results[this.results.length - 1 - h];
-    if (!list || j >= list.length) return false;
-    const doc = list[j] as string;
-    if (list.indexOf(doc) !== j) return false;
-    for (let g = 0; g < h; g += 1) if ((this.results[this.results.length - 1 - g] as string[]).includes(doc)) return false;
-    return true;
+    return canonicalValid(sym, this.results, this.opts.k, this.opts.visitDepth ?? 1);
   }
 
   private send(q: string, fromAgent = false): void {
