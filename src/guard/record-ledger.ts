@@ -1,0 +1,330 @@
+// M29: shared records, several reader contexts, and rekeying (docs/research/M29_SHARED_RECORDS.md).
+//
+// A fictional offline ledger on top of the M28 affordable-set schedule. Accounting only; not wired into
+// the firewall. The rules it implements:
+//
+//   S1  One budget per secret value, not per context and not per key. A record holds a secret value
+//       (a version). Every release by a context is charged to every version in that context's taint,
+//       whichever context made it and whichever observer receives it.
+//   S2  Menus use the true accounted state. A context's menu is the M28 affordable set with
+//       rem = min over its taint of (B - used), where `used` counts every charged release, including
+//       releases delivered to another observer (an "unpublished" drain). The bound is then a joint bound
+//       over all observers together; any one observer sees a coarsening of it.
+//   S3  Rekeying is not rotation. A rekey issues a new key for the same version and revokes the old key
+//       (no new reads with it). The version, its used charge and every context's taint stay. Only a new
+//       secret value (rotateSecret) starts a fresh budget, and only for contexts that read just that value.
+//   S4  Dependency changes are releases (M28): a tainted context that reads another version publishes a
+//       charged 'read' under its menu. A context with empty taint reads for free.
+//
+// Research-only UNSOUND flags reproduce the obvious wrong designs for negative controls:
+//   unsafePerContextBudget   budgets per (context, version): each reader of a shared record gets B.
+//   unsafeRekeyResets        a rekey starts a new version with used 0 for the same secret value.
+//   unsafeMenuPublishedOnly  menus subtract only charges to the main observer (O1); unpublished drains
+//                            are charged but not counted in menus.
+
+import { priceCode } from './epoch-ledger.ts';
+
+export interface RecordPolicy {
+  /** Budget in bits per secret value. */
+  B: number;
+  /** Declared public code (symbol -> probability). Needs 'silent'; 'read' prices dependency changes. */
+  code: Readonly<Record<string, number>>;
+  /** Always-kept symbol (default 'stop' if declared, else 'silent'). */
+  anchor?: string;
+  unsafePerContextBudget?: boolean;
+  unsafeRekeyResets?: boolean;
+  unsafeMenuPublishedOnly?: boolean;
+}
+
+export interface Version {
+  idx: number;
+  record: string;
+  /** Identity of the underlying secret value; a sound rekey never changes it, rotateSecret always does. */
+  secret: number;
+  used: number;
+  /** Charges from releases delivered to the main observer O1 (used only by the unsafe published-only menu). */
+  publishedUsed: number;
+}
+
+interface Key {
+  version: number;
+  revoked: boolean;
+}
+
+export type RecordResult =
+  | { ok: true; published: string; bits: number; charged: number[] }
+  | { ok: false; reason: 'unauthorized' | 'unknown-symbol' | 'unaffordable' | 'revoked' };
+
+export class RecordLedger {
+  readonly policy: RecordPolicy;
+  readonly prices: Map<string, number>;
+  readonly anchor: string;
+  readonly versions: Version[] = [];
+  private readonly anchorBits: number;
+  private readonly keys = new Map<number, Key>();
+  private readonly live = new Map<string, number>(); // record -> live version idx
+  private readonly taint = new Map<string, Set<number>>();
+  private readonly ctxUsed = new Map<string, number>(); // `${ctx}|${v}` (per-context unsafe mode)
+  private nextKey = 1;
+  private nextSecret = 1;
+
+  constructor(policy: RecordPolicy) {
+    this.policy = policy;
+    this.prices = priceCode(policy.code);
+    const cmax = Math.max(...this.prices.values());
+    if (!Number.isFinite(policy.B) || cmax > policy.B + 1e-9) throw new Error('every symbol must fit in B');
+    this.anchor = policy.anchor ?? (this.prices.has('stop') ? 'stop' : 'silent');
+    if (!this.prices.has(this.anchor) || this.anchor === 'read') throw new Error(`bad anchor '${this.anchor}'`);
+    this.anchorBits = this.prices.get(this.anchor) as number;
+  }
+
+  /** Creates a record with a fresh secret value and returns its first key. */
+  create(record: string): number {
+    if (this.live.has(record)) throw new Error(`record '${record}' exists`);
+    return this.newVersion(record, this.nextSecret++);
+  }
+
+  private newVersion(record: string, secret: number): number {
+    const idx = this.versions.length;
+    this.versions.push({ idx, record, secret, used: 0, publishedUsed: 0 });
+    this.live.set(record, idx);
+    return this.issue(idx);
+  }
+
+  private issue(version: number): number {
+    const id = this.nextKey++;
+    this.keys.set(id, { version, revoked: false });
+    return id;
+  }
+
+  /**
+   * S3: re-issues access to the same secret value. The old key is revoked (refused for new reads); the
+   * version, its charge and every taint are kept. Under unsafeRekeyResets the new key opens a new
+   * version with used 0 for the same secret (the wrong design).
+   */
+  rekey(oldKey: number): number {
+    const k = this.keys.get(oldKey);
+    if (!k || k.revoked) throw new Error('rekey: unknown or revoked key');
+    k.revoked = true;
+    const v = this.versions[k.version] as Version;
+    if (this.policy.unsafeRekeyResets) return this.newVersion(v.record, v.secret);
+    return this.issue(k.version);
+  }
+
+  /** A new secret value for the record (true rotation): revoke every key of the record, fresh version. */
+  rotateSecret(record: string): number {
+    for (const k of this.keys.values()) if ((this.versions[k.version] as Version).record === record) k.revoked = true;
+    return this.newVersion(record, this.nextSecret++);
+  }
+
+  open(ctx: string): void {
+    if (!this.taint.has(ctx)) this.taint.set(ctx, new Set());
+  }
+
+  taintOf(ctx: string): number[] {
+    return [...(this.taint.get(ctx) ?? [])].sort((a, b) => a - b);
+  }
+
+  private usedFor(ctx: string, v: Version, menu: boolean): number {
+    if (this.policy.unsafePerContextBudget) return this.ctxUsed.get(`${ctx}|${v.idx}`) ?? 0;
+    if (menu && this.policy.unsafeMenuPublishedOnly) return v.publishedUsed;
+    return v.used;
+  }
+
+  /** Remaining bits for ctx's menu: min over its taint (Infinity if untainted). */
+  remaining(ctx: string): number {
+    const t = this.taint.get(ctx);
+    if (!t || t.size === 0) return Infinity;
+    let rem = Infinity;
+    for (const i of t) rem = Math.min(rem, this.policy.B - this.usedFor(ctx, this.versions[i] as Version, true));
+    return rem;
+  }
+
+  /** The M28 affordable set: anchor + every symbol with full price <= rem - anchor price. */
+  menu(ctx: string): { rem: number; members: string[]; mass: number } {
+    const rem = this.remaining(ctx);
+    const lim = rem - this.anchorBits + 1e-12;
+    const members: string[] = [];
+    let mass = 0;
+    for (const [sym, b] of this.prices) {
+      if (sym !== this.anchor && b > lim) continue;
+      members.push(sym);
+      mass += this.policy.code[sym] as number;
+    }
+    return { rem, members, mass };
+  }
+
+  /**
+   * ctx reads the record version behind `key`. Refused for a revoked key. S4: if ctx is already tainted
+   * and does not yet hold this version, the read is a charged release of 'read' (to `observer`).
+   */
+  read(ctx: string, key: number, observer = 'O1'): RecordResult {
+    const t = this.taint.get(ctx);
+    const k = this.keys.get(key);
+    if (!t || !k) return { ok: false, reason: 'unauthorized' };
+    if (k.revoked) return { ok: false, reason: 'revoked' };
+    let res: RecordResult = { ok: true, published: 'read', bits: 0, charged: [] };
+    if (t.size > 0 && !t.has(k.version)) {
+      if (!this.prices.has('read')) return { ok: false, reason: 'unknown-symbol' };
+      res = this.charge(ctx, 'read', observer);
+      if (!res.ok) return res;
+    }
+    t.add(k.version);
+    return res;
+  }
+
+  /** ctx releases `symbol` to `observer` ('O1' is the main observer). Non-members change nothing. */
+  release(ctx: string, symbol: string, observer = 'O1'): RecordResult {
+    if (!this.taint.has(ctx)) return { ok: false, reason: 'unauthorized' };
+    if (symbol === 'read' || !this.prices.has(symbol)) return { ok: false, reason: 'unknown-symbol' };
+    return this.charge(ctx, symbol, observer);
+  }
+
+  private charge(ctx: string, symbol: string, observer: string): RecordResult {
+    const m = this.menu(ctx);
+    if (!m.members.includes(symbol)) return { ok: false, reason: 'unaffordable' };
+    const bits = Math.max(0, (this.prices.get(symbol) as number) + Math.log2(m.mass));
+    const t = this.taint.get(ctx) as Set<number>;
+    for (const i of t) {
+      const v = this.versions[i] as Version;
+      v.used += bits;
+      if (observer === 'O1') v.publishedUsed += bits;
+      const key = `${ctx}|${i}`;
+      this.ctxUsed.set(key, (this.ctxUsed.get(key) ?? 0) + bits);
+    }
+    return { ok: true, published: symbol, bits, charged: [...t].sort((a, b) => a - b) };
+  }
+
+  /** Total charge to one underlying secret value (summed over versions that hold it). */
+  secretCharge(secret: number): number {
+    let s = 0;
+    for (const v of this.versions) if (v.secret === secret) s += v.used;
+    return s;
+  }
+
+  liveKeyOf(record: string): number {
+    const v = this.live.get(record);
+    for (const [id, k] of this.keys) if (k.version === v && !k.revoked) return id;
+    throw new Error(`no live key for '${record}'`);
+  }
+
+  clone(): RecordLedger {
+    const c = new RecordLedger(this.policy);
+    for (const v of this.versions) c.versions.push({ ...v });
+    for (const [id, k] of this.keys) c.keys.set(id, { ...k });
+    for (const [r, v] of this.live) c.live.set(r, v);
+    for (const [k, v] of this.taint) c.taint.set(k, new Set(v));
+    for (const [k, v] of this.ctxUsed) c.ctxUsed.set(k, v);
+    c.nextKey = this.nextKey;
+    c.nextSecret = this.nextSecret;
+    return c;
+  }
+
+  stateKey(): string {
+    return JSON.stringify([
+      this.versions.map((v) => [v.secret, +v.used.toFixed(9), +v.publishedUsed.toFixed(9)]),
+      [...this.keys].map(([i, k]) => [i, k.version, k.revoked]),
+      [...this.taint].map(([k, v]) => [k, [...v].sort()]),
+      [...this.ctxUsed].map(([k, v]) => [k, +v.toFixed(9)]).sort(),
+    ]);
+  }
+}
+
+/** One reader context in a shared-record scenario. */
+export interface Reader {
+  name: string;
+  /** Records read at the start of `fromRound` (in order). A later record is a charged dependency change. */
+  reads: string[];
+  fromRound: number;
+  /** Observer that receives this context's releases ('O1' main; anything else is an unpublished drain). */
+  observer: string;
+  /** If set, the context always tries this symbol (its choice depends on no secret varied in the check). */
+  fixed?: string;
+  /** Let the context choose, each round, whether to read `optionalRead` (a choice: charged when tainted). */
+  optionalRead?: string;
+}
+
+export interface SharedScenario {
+  records: string[];
+  readers: Reader[];
+  /** Rounds at the start of which the first record is rekeyed (a public, scheduled event). */
+  rekeyAt?: number[];
+  /** Secret value whose leak is measured (default 1, the first record's first value). */
+  secret?: number;
+  limit?: number;
+}
+
+/**
+ * Exhaustive check over all secret-dependent choices of the readers (every non-fixed reader chooses any
+ * declared symbol each round; a non-member is replaced by the anchor). The joint transcript is every event
+ * to every observer, tagged with context and observer. Returns distinct joint transcripts, distinct O1-only
+ * transcripts, the Kraft sum over joint transcripts of 2^-(charge to the measured secret), and the largest
+ * charge to that secret. Sound designs keep joint <= 2^B and Kraft <= 1.
+ */
+export function sharedViews(R: number, policy: RecordPolicy, sc: SharedScenario): { joint: number; o1: number; kraft: number; maxSecret: number } {
+  const syms = Object.keys(policy.code).filter((s) => s !== 'read');
+  const secret = sc.secret ?? 1;
+  const seen = new Map<string, number>();
+  const o1 = new Set<string>();
+  const visited = new Set<string>();
+  let maxSecret = 0;
+  const limit = sc.limit ?? 200000;
+  const init = new RecordLedger(policy);
+  for (const r of sc.records) init.create(r);
+  for (const rd of sc.readers) init.open(rd.name);
+
+  // Each round: rekeys, then readers act in order. A reader's per-round step is (optional read) + symbol.
+  type Step = { led: RecordLedger; tr: string[] };
+  const dfs = (st: Step, r: number, i: number): void => {
+    if (seen.size > limit) return;
+    const key = `${r}|${i}|${st.tr.join(',')}|${st.led.stateKey()}`;
+    if (visited.has(key)) return;
+    visited.add(key);
+    maxSecret = Math.max(maxSecret, st.led.secretCharge(secret));
+    if (r === R) {
+      const k = st.tr.join(',');
+      seen.set(k, Math.min(seen.get(k) ?? Infinity, st.led.secretCharge(secret)));
+      o1.add(st.tr.filter((e) => e.endsWith('@O1')).join(','));
+      return;
+    }
+    if (i === sc.readers.length) return dfs(st, r + 1, 0);
+    let base = st;
+    if (i === 0 && sc.rekeyAt?.includes(r)) {
+      const l = st.led.clone();
+      l.rekey(l.liveKeyOf(sc.records[0] as string));
+      base = { led: l, tr: [...st.tr, 'rekey@all'] };
+    }
+    const rd = sc.readers[i] as Reader;
+    if (r < rd.fromRound) return dfs(base, r, i + 1);
+    const prep = base.led.clone();
+    const ptr = [...base.tr];
+    if (r === rd.fromRound) {
+      for (const rec of rd.reads) {
+        const res = prep.read(rd.name, prep.liveKeyOf(rec), rd.observer);
+        if (res.ok && res.bits > 0) ptr.push(`${rd.name}:read@${rd.observer}`);
+        else if (!res.ok) ptr.push(`${rd.name}:readX@${rd.observer}`);
+      }
+    }
+    const canRead = rd.optionalRead !== undefined;
+    for (const doRead of canRead && !rd.fixed ? [false, true] : [false]) {
+      for (const sym of rd.fixed ? [rd.fixed] : syms) {
+        const l = prep.clone();
+        const t = [...ptr];
+        if (doRead) {
+          const before = l.taintOf(rd.name).join();
+          const rr = l.read(rd.name, l.liveKeyOf(rd.optionalRead as string), rd.observer);
+          if (l.taintOf(rd.name).join() === before) continue; // nothing new to read: same as not reading
+          t.push(rr.ok ? `${rd.name}:read@${rd.observer}` : `${rd.name}:readX@${rd.observer}`);
+        }
+        let res = l.release(rd.name, sym, rd.observer);
+        if (!res.ok) res = l.release(rd.name, l.anchor, rd.observer);
+        t.push(`${rd.name}:${res.ok ? res.published : 'X'}@${rd.observer}`);
+        dfs({ led: l, tr: t }, r, i + 1);
+      }
+    }
+  };
+  dfs({ led: init, tr: [] }, 0, 0);
+  let kraft = 0;
+  for (const u of seen.values()) kraft += 2 ** -u;
+  return { joint: seen.size, o1: o1.size, kraft, maxSecret };
+}
