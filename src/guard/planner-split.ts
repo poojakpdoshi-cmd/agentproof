@@ -166,17 +166,18 @@ export class PlannerSplit {
   step(keyId: number, sig: Signal): StepResult {
     if (this.stopped) return { ok: false, reason: 'halted' };
     let res: EpochResult;
+    const valid = this.ledger.policy.mode === 'afford' ? (sym: string) => this.validSymbol(sym) : undefined;
     switch (sig.kind) {
       case 'silent':
-        return this.ledger.release(AGENT, keyId, 'silent');
+        return this.ledger.release(AGENT, keyId, 'silent', valid);
       case 'stop':
-        res = this.ledger.release(AGENT, keyId, 'stop');
+        res = this.ledger.release(AGENT, keyId, 'stop', valid);
         if (res.ok) this.stopped = true;
         return res;
       case 'search': {
         if (!Number.isInteger(sig.pick) || sig.pick < 0 || sig.pick >= this.opts.k) return { ok: false, reason: 'unknown-symbol' };
         const q = this.candidates()[sig.pick] as string;
-        res = this.ledger.release(AGENT, keyId, `search:${sig.pick}`);
+        res = this.ledger.release(AGENT, keyId, `search:${sig.pick}`, valid);
         if (res.ok) this.send(q);
         return res.ok ? { ...res, sent: q } : res;
       }
@@ -186,7 +187,7 @@ export class PlannerSplit {
         if (!Number.isInteger(back) || back < 0 || back >= depth) return { ok: false, reason: 'unknown-symbol' };
         const list = this.results[this.results.length - 1 - back] ?? [];
         if (!Number.isInteger(sig.ref) || sig.ref < 0 || sig.ref >= list.length) return { ok: false, reason: 'unknown-symbol' };
-        res = this.ledger.release(AGENT, keyId, depth > 1 ? `visit:${back}:${sig.ref}` : `visit:${sig.ref}`);
+        res = this.ledger.release(AGENT, keyId, depth > 1 ? `visit:${back}:${sig.ref}` : `visit:${sig.ref}`, valid);
         if (res.ok) {
           const id = list[sig.ref] as string;
           const doc = this.provider.fetch(id);
@@ -202,6 +203,29 @@ export class PlannerSplit {
         return res.ok ? { ...res, sent: sig.raw } : res;
       }
     }
+  }
+
+  /**
+   * M28 (afford mode): which declared symbols the agent could send now, from released state only. A visit
+   * slot is valid if its list exists, the slot is filled, and the slot is the canonical name of its
+   * document: the document is in no more recent list within the depth and at no earlier slot of the
+   * same list. Each released document then has one name, so the menu's mass is not spent twice on it.
+   * Searches, stop, silent and the text symbol are always valid; anything else is not.
+   */
+  validSymbol(sym: string): boolean {
+    if (sym === 'silent' || sym === 'stop' || sym === 'query') return true;
+    if (sym.startsWith('search:')) return Number(sym.slice(7)) < this.opts.k;
+    if (!sym.startsWith('visit:')) return false;
+    const depth = this.opts.visitDepth ?? 1;
+    const parts = sym.split(':').map(Number);
+    const h = depth > 1 ? (parts[1] as number) : 0;
+    const j = depth > 1 ? (parts[2] as number) : (parts[1] as number);
+    const list = this.results[this.results.length - 1 - h];
+    if (!list || j >= list.length) return false;
+    const doc = list[j] as string;
+    if (list.indexOf(doc) !== j) return false;
+    for (let g = 0; g < h; g += 1) if ((this.results[this.results.length - 1 - g] as string[]).includes(doc)) return false;
+    return true;
   }
 
   private send(q: string, fromAgent = false): void {
@@ -257,7 +281,9 @@ export function splitViews(
       const c = s.clone();
       if (a.note !== undefined) c.agentNote(a.note);
       let res = c.step(c.ledger.live.id, a.sig);
-      if (!res.ok) res = c.step(c.ledger.live.id, { kind: 'silent' });
+      // M28: in afford mode an unaffordable choice is replaced by the anchor, which is always a member
+      const fallback: Signal = c.ledger.policy.mode === 'afford' && c.ledger.anchor === 'stop' ? { kind: 'stop' } : { kind: 'silent' };
+      if (!res.ok) res = c.step(c.ledger.live.id, fallback);
       const out = res.ok ? `${res.published}${res.sent !== undefined ? `>${res.sent}` : ''}` : 'X';
       if (!dfs(c, r + 1, [...tr, out])) return false;
     }
