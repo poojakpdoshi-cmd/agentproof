@@ -23,6 +23,10 @@ export interface Case {
   s7?: boolean; // M31 S7: codeFor(rem) for every holder
   ignoreCaps?: boolean; // UNSOUND N10
   choiceBit?: boolean; // the minter's choice of d is published: a charged 1-bit event before the derive
+  p1?: string[]; // M33: records P1 holds (default ['key'])
+  p2?: string[]; // M33: records P2 holds (default the token it is given); with 'key' in it P2 is free (solve N = Infinity)
+  coveredUsesCap?: boolean; // M33 UNSOUND: the M32 cap rule when a context holds a parent and its derivative
+  lazyCapMinusFlag?: boolean; // M33 UNSOUND: the M32 lazy cap of d - 1 after the flag bit
 }
 
 export function setup(c: Case, B: number): RecordLedger {
@@ -31,6 +35,8 @@ export function setup(c: Case, B: number): RecordLedger {
   if (c.mode === 'upfront' || c.mode === 'lazy-flag' || c.mode === 'lazy') pol.declared = c.mode;
   if (c.s7) pol.codeFor = (rem: number) => (rem >= 3 ? C : SKEW);
   if (c.ignoreCaps) pol.unsafeIgnoreCaps = true;
+  if (c.coveredUsesCap) pol.unsafeCoveredUsesCap = true;
+  if (c.lazyCapMinusFlag) pol.unsafeLazyCapMinusFlag = true;
   const l = new RecordLedger(pol);
   l.create('key');
   if (c.choiceBit) l.deriveDeclared('choice', ['key'], 1); // nobody holds it: charges K exactly 1 bit
@@ -42,10 +48,9 @@ export function setup(c: Case, B: number): RecordLedger {
     else l.deriveFrom('tok2', ['tok']);
     held = 'tok2';
   }
-  l.open('P1');
-  l.open('P2');
-  l.read('P1', l.liveKeyOf('key'), 'O1');
-  l.read('P2', l.liveKeyOf(held), 'O2');
+  const keysOf = (rs: string[]) => rs.map((r) => l.liveKeyOf(r));
+  l.openWith('P1', keysOf(c.p1 ?? ['key']));
+  l.openWith('P2', keysOf(c.p2 ?? [held]));
   return l;
 }
 
