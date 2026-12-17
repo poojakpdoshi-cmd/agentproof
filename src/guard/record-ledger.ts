@@ -15,12 +15,20 @@
 //       secret value (rotateSecret) starts a fresh budget, and only for contexts that read just that value.
 //   S4  Dependency changes are releases (M28): a tainted context that reads another version publishes a
 //       charged 'read' under its menu. A context with empty taint reads for free.
+//   S5  (M30) Provenance follows data flow. A record written by a context (derived, minted or copied from
+//       what it read) keeps the versions that context held as ancestors, by stable version id, never by
+//       comparing contents. A release by any context holding the new record is charged to the new version
+//       and to every ancestor (transitively), and its menu uses the smallest remainder among them. Rekeying
+//       a derived record keeps its ancestors; only an independent record (create) starts a separate balance.
+//   S6  (M30) Menus may be restricted by a validity predicate computed from the releasing context's released
+//       state (the M26/M28 planner split); the affordable set and its mass are taken over valid symbols only.
 //
 // Research-only UNSOUND flags reproduce the obvious wrong designs for negative controls:
 //   unsafePerContextBudget   budgets per (context, version): each reader of a shared record gets B.
 //   unsafeRekeyResets        a rekey starts a new version with used 0 for the same secret value.
 //   unsafeMenuPublishedOnly  menus subtract only charges to the main observer (O1); unpublished drains
 //                            are charged but not counted in menus.
+//   unsafeDerivedFresh       (M30) a derived record gets a fresh balance and no ancestors.
 
 import { priceCode } from './epoch-ledger.ts';
 
@@ -34,7 +42,11 @@ export interface RecordPolicy {
   unsafePerContextBudget?: boolean;
   unsafeRekeyResets?: boolean;
   unsafeMenuPublishedOnly?: boolean;
+  unsafeDerivedFresh?: boolean;
 }
+
+/** M30: symbols the releasing context may send now, from its released state (planner split). */
+export type Validity = (symbol: string) => boolean;
 
 export interface Version {
   idx: number;
@@ -44,6 +56,8 @@ export interface Version {
   used: number;
   /** Charges from releases delivered to the main observer O1 (used only by the unsafe published-only menu). */
   publishedUsed: number;
+  /** M30 S5: versions this one was derived from (closed under ancestry), by stable id. */
+  ancestors: number[];
 }
 
 interface Key {
@@ -84,9 +98,44 @@ export class RecordLedger {
     return this.newVersion(record, this.nextSecret++);
   }
 
-  private newVersion(record: string, secret: number): number {
+  /**
+   * M30 S5: `ctx` writes a new record derived from (or a copy of) what it holds, e.g. a token minted from a
+   * key. The new version carries a fresh secret id and, as ancestors, every version in ctx's taint closure.
+   * Writing is not a release here: in the checks a derive is a scheduled, public event. A derive that a
+   * tainted context can choose to make or not is itself a choice and must be a charged symbol.
+   */
+  derive(record: string, ctx: string): number {
+    if (this.live.has(record)) throw new Error(`record '${record}' exists`);
+    const t = this.taint.get(ctx);
+    if (!t) throw new Error(`derive: unknown context '${ctx}'`);
+    const anc = this.policy.unsafeDerivedFresh ? [] : this.closure(t);
+    return this.newVersion(record, this.nextSecret++, anc);
+  }
+
+  /** M30: a scheduled writer derives `record` from the live versions of `parents` (same rule as derive). */
+  deriveFrom(record: string, parents: string[]): number {
+    if (this.live.has(record)) throw new Error(`record '${record}' exists`);
+    const vs = parents.map((p) => {
+      const v = this.live.get(p);
+      if (v === undefined) throw new Error(`unknown record '${p}'`);
+      return v;
+    });
+    return this.newVersion(record, this.nextSecret++, this.policy.unsafeDerivedFresh ? [] : this.closure(vs));
+  }
+
+  /** Versions charged by a release of a context holding `vs`: the versions and all their ancestors. */
+  closure(vs: Iterable<number>): number[] {
+    const out = new Set<number>();
+    for (const i of vs) {
+      out.add(i);
+      for (const a of (this.versions[i] as Version).ancestors) out.add(a);
+    }
+    return [...out].sort((a, b) => a - b);
+  }
+
+  private newVersion(record: string, secret: number, ancestors: number[] = []): number {
     const idx = this.versions.length;
-    this.versions.push({ idx, record, secret, used: 0, publishedUsed: 0 });
+    this.versions.push({ idx, record, secret, used: 0, publishedUsed: 0, ancestors: [...ancestors] });
     this.live.set(record, idx);
     return this.issue(idx);
   }
@@ -107,7 +156,7 @@ export class RecordLedger {
     if (!k || k.revoked) throw new Error('rekey: unknown or revoked key');
     k.revoked = true;
     const v = this.versions[k.version] as Version;
-    if (this.policy.unsafeRekeyResets) return this.newVersion(v.record, v.secret);
+    if (this.policy.unsafeRekeyResets) return this.newVersion(v.record, v.secret, v.ancestors);
     return this.issue(k.version);
   }
 
@@ -136,18 +185,18 @@ export class RecordLedger {
     const t = this.taint.get(ctx);
     if (!t || t.size === 0) return Infinity;
     let rem = Infinity;
-    for (const i of t) rem = Math.min(rem, this.policy.B - this.usedFor(ctx, this.versions[i] as Version, true));
+    for (const i of this.closure(t)) rem = Math.min(rem, this.policy.B - this.usedFor(ctx, this.versions[i] as Version, true));
     return rem;
   }
 
   /** The M28 affordable set: anchor + every symbol with full price <= rem - anchor price. */
-  menu(ctx: string): { rem: number; members: string[]; mass: number } {
+  menu(ctx: string, valid?: Validity): { rem: number; members: string[]; mass: number } {
     const rem = this.remaining(ctx);
     const lim = rem - this.anchorBits + 1e-12;
     const members: string[] = [];
     let mass = 0;
     for (const [sym, b] of this.prices) {
-      if (sym !== this.anchor && b > lim) continue;
+      if (sym !== this.anchor && (b > lim || (valid && !valid(sym)))) continue;
       members.push(sym);
       mass += this.policy.code[sym] as number;
     }
@@ -158,7 +207,7 @@ export class RecordLedger {
    * ctx reads the record version behind `key`. Refused for a revoked key. S4: if ctx is already tainted
    * and does not yet hold this version, the read is a charged release of 'read' (to `observer`).
    */
-  read(ctx: string, key: number, observer = 'O1'): RecordResult {
+  read(ctx: string, key: number, observer = 'O1', valid?: Validity): RecordResult {
     const t = this.taint.get(ctx);
     const k = this.keys.get(key);
     if (!t || !k) return { ok: false, reason: 'unauthorized' };
@@ -166,7 +215,7 @@ export class RecordLedger {
     let res: RecordResult = { ok: true, published: 'read', bits: 0, charged: [] };
     if (t.size > 0 && !t.has(k.version)) {
       if (!this.prices.has('read')) return { ok: false, reason: 'unknown-symbol' };
-      res = this.charge(ctx, 'read', observer);
+      res = this.charge(ctx, 'read', observer, valid);
       if (!res.ok) return res;
     }
     t.add(k.version);
@@ -174,17 +223,17 @@ export class RecordLedger {
   }
 
   /** ctx releases `symbol` to `observer` ('O1' is the main observer). Non-members change nothing. */
-  release(ctx: string, symbol: string, observer = 'O1'): RecordResult {
+  release(ctx: string, symbol: string, observer = 'O1', valid?: Validity): RecordResult {
     if (!this.taint.has(ctx)) return { ok: false, reason: 'unauthorized' };
     if (symbol === 'read' || !this.prices.has(symbol)) return { ok: false, reason: 'unknown-symbol' };
-    return this.charge(ctx, symbol, observer);
+    return this.charge(ctx, symbol, observer, valid);
   }
 
-  private charge(ctx: string, symbol: string, observer: string): RecordResult {
-    const m = this.menu(ctx);
+  private charge(ctx: string, symbol: string, observer: string, valid?: Validity): RecordResult {
+    const m = this.menu(ctx, valid);
     if (!m.members.includes(symbol)) return { ok: false, reason: 'unaffordable' };
     const bits = Math.max(0, (this.prices.get(symbol) as number) + Math.log2(m.mass));
-    const t = this.taint.get(ctx) as Set<number>;
+    const t = this.closure(this.taint.get(ctx) as Set<number>);
     for (const i of t) {
       const v = this.versions[i] as Version;
       v.used += bits;
@@ -192,7 +241,7 @@ export class RecordLedger {
       const key = `${ctx}|${i}`;
       this.ctxUsed.set(key, (this.ctxUsed.get(key) ?? 0) + bits);
     }
-    return { ok: true, published: symbol, bits, charged: [...t].sort((a, b) => a - b) };
+    return { ok: true, published: symbol, bits, charged: t };
   }
 
   /** Total charge to one underlying secret value (summed over versions that hold it). */
@@ -210,7 +259,7 @@ export class RecordLedger {
 
   clone(): RecordLedger {
     const c = new RecordLedger(this.policy);
-    for (const v of this.versions) c.versions.push({ ...v });
+    for (const v of this.versions) c.versions.push({ ...v, ancestors: [...v.ancestors] });
     for (const [id, k] of this.keys) c.keys.set(id, { ...k });
     for (const [r, v] of this.live) c.live.set(r, v);
     for (const [k, v] of this.taint) c.taint.set(k, new Set(v));
@@ -247,6 +296,8 @@ export interface Reader {
 export interface SharedScenario {
   records: string[];
   readers: Reader[];
+  /** M30: records written at the start by a minting context that reads `from` (scheduled, public). */
+  derive?: { record: string; from: string[] }[];
   /** Rounds at the start of which the first record is rekeyed (a public, scheduled event). */
   rekeyAt?: number[];
   /** Secret value whose leak is measured (default 1, the first record's first value). */
@@ -271,6 +322,9 @@ export function sharedViews(R: number, policy: RecordPolicy, sc: SharedScenario)
   const limit = sc.limit ?? 200000;
   const init = new RecordLedger(policy);
   for (const r of sc.records) init.create(r);
+  for (const d of sc.derive ?? []) {
+    init.deriveFrom(d.record, d.from);
+  }
   for (const rd of sc.readers) init.open(rd.name);
 
   // Each round: rekeys, then readers act in order. A reader's per-round step is (optional read) + symbol.
